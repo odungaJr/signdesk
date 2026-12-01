@@ -1,0 +1,7 @@
+node_modules/
+dist/app/
+*.p12
+*.pfx
+*.pem
+*.key
+.DS_Store

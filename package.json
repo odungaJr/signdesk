@@ -1,0 +1,17 @@
+{
+  "name": "signdesk",
+  "version": "1.0.0",
+  "description": "Local-only PDF signing: visible signature plus a certificate (PKCS#7) signature that Adobe and other readers can validate.",
+  "private": true,
+  "scripts": {
+    "build": "node src/build.js",
+    "test": "node test/core.test.js"
+  },
+  "dependencies": {
+    "pdf-lib": "1.17.1",
+    "pdfjs-dist": "6.2.108"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

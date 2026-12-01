@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SignDesk — PDF signing</title>
+%%MANIFEST%%
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=Great+Vibes&family=Dancing+Script:wght@600&family=Allura&display=swap" rel="stylesheet">
+<style>
+/* VOICE: calm, exact, trustworthy — a desk tool for signing contracts
+   IDEA: a notary's desk: the paper in the middle, the seal and pen to the side
+   PICTURE: the document itself, large, with the signature stamp you place on it
+   COLOUR and TYPE: navy #1F4E78 desk, white paper, one vermilion seal accent; IBM Plex Sans
+   LAYOUT: tool panel left, document right; stacks under 900px */
+:root{color-scheme:light dark;
+  --bg:light-dark(#eef2f6,#0c1620);--panel:light-dark(#ffffff,#13212e);--ink:light-dark(#13212e,#e6edf3);--mute:light-dark(#5b6b7a,#93a4b4);
+  --line:light-dark(#d7dfe7,#253545);--navy:#1F4E78;--navy2:light-dark(#1F4E78,#6fa3d1);--soft:light-dark(#E8F1F8,#182c3d);
+  --seal:#c8322b;--ok:light-dark(#137a43,#4cc787);--warn:light-dark(#a15c00,#f0b45a);--bad:light-dark(#b3261e,#ff7a70)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+button,input,select{font:inherit;color:inherit}
+header{background:var(--navy);color:#fff;display:flex;align-items:center;gap:20px;padding:12px max(3vw,16px);flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:19px;letter-spacing:.2px}
+.brand svg{flex:none}
+.tabs{display:flex;gap:4px;background:rgba(255,255,255,.1);padding:4px;border-radius:10px}
+.tabs button{border:0;background:none;color:#dbe7f2;padding:8px 16px;border-radius:7px;cursor:pointer;font-weight:500;min-height:38px}
+.tabs button[aria-selected=true]{background:#fff;color:var(--navy)}
+.who{margin-left:auto;font-size:13px;color:#cfe0ef;display:flex;align-items:center;gap:8px}
+.who b{color:#fff}
+.dot{width:8px;height:8px;border-radius:50%;background:#7f93a6;display:inline-block}.dot.on{background:#5fe09b}
+main{display:grid;grid-template-columns:minmax(300px,380px) minmax(0,1fr);gap:20px;padding:20px max(3vw,16px);max-width:1500px;margin:0 auto}
+@media(max-width:900px){main{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+.card h2{margin:0 0 10px;font-size:15px;display:flex;align-items:center;gap:8px;color:var(--navy2)}
+.card h2 .n{width:22px;height:22px;border-radius:50%;background:var(--navy);color:#fff;font-size:12px;display:grid;place-items:center;flex:none}
+.card h2 .n.done{background:var(--ok)}
+label{display:block;font-size:13px;color:var(--mute);margin:8px 0 3px}
+input[type=text],input[type=password],input[type=email],input[type=number],select{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:16px;min-height:42px}
+input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within{outline:2px solid var(--navy2);outline-offset:2px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row>*{flex:1}
+.btn{border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:9px 14px;cursor:pointer;min-height:42px;font-weight:500}
+.btn:hover{border-color:var(--navy2)}
+.btn.primary{background:var(--navy);border-color:var(--navy);color:#fff}
+.btn.seal{background:var(--seal);border-color:var(--seal);color:#fff;font-size:16px;font-weight:600;width:100%;min-height:50px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.link{border:0;background:none;color:var(--navy2);cursor:pointer;padding:6px 0;text-decoration:underline;min-height:32px}
+.seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;margin-bottom:10px}
+.seg button{flex:1;border:0;background:none;padding:8px;cursor:pointer;min-height:40px}
+.seg button[aria-pressed=true]{background:var(--soft);color:var(--navy2);font-weight:600}
+.muted{color:var(--mute);font-size:13px}
+.idbox{background:var(--soft);border-radius:10px;padding:12px;font-size:14px}
+.idbox .cn{font-weight:700;font-size:16px}
+.badge{display:inline-block;font-size:12px;padding:2px 8px;border-radius:99px;background:var(--line);margin:4px 4px 0 0}
+.badge.warn{background:light-dark(#fdebd0,#3d2c12);color:var(--warn)}.badge.ok{background:light-dark(#dcf3e6,#123222);color:var(--ok)}
+.fp{font:12px/1.4 ui-monospace,Consolas,monospace;overflow-wrap:anywhere;color:var(--mute)}
+#pad{width:100%;height:150px;border:1px dashed var(--line);border-radius:8px;background:light-dark(#fff,#f7f9fb);touch-action:none;cursor:crosshair;display:block}
+.swatches{display:flex;gap:6px}.swatches button{width:30px;height:30px;border-radius:50%;border:2px solid transparent;cursor:pointer}
+.swatches button[aria-pressed=true]{border-color:var(--ink)}
+.fonts{display:grid;gap:6px}.fonts button{border:1px solid var(--line);background:light-dark(#fff,#f7f9fb);color:#1F4E78;border-radius:8px;padding:4px 10px;font-size:30px;text-align:left;cursor:pointer;min-height:52px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.fonts button[aria-pressed=true]{border-color:var(--navy);box-shadow:0 0 0 2px var(--soft)}
+.preview{height:70px;border-radius:8px;background:light-dark(#fff,#f7f9fb);border:1px solid var(--line);display:grid;place-items:center;margin-top:8px}
+.preview img{max-height:60px;max-width:90%}
+.check{display:flex;gap:8px;align-items:flex-start;font-size:14px;margin-top:8px;color:var(--ink)}.check input{width:18px;height:18px;margin-top:2px;flex:none}
+.viewer{background:var(--panel);border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column;min-height:70vh}
+.vbar{display:flex;gap:10px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.vbar .name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.vbar .pg{display:flex;gap:6px;align-items:center;white-space:nowrap}
+.vbar .pg .btn{min-height:36px;padding:4px 12px}
+.stage{flex:1;overflow:auto;padding:20px;display:flex;justify-content:center;align-items:flex-start;background:light-dark(#dfe6ed,#0a131b)}
+.paper{position:relative;box-shadow:0 2px 10px rgba(0,0,0,.25);background:#fff;cursor:copy}
+.paper canvas{display:block}
+.stamp{position:absolute;border:2px solid var(--seal);background:rgba(200,50,43,.06);cursor:move;display:flex;touch-action:none}
+.stamp img{width:100%;height:100%;object-fit:contain;pointer-events:none}
+.stamp .grip{position:absolute;right:-8px;bottom:-8px;width:16px;height:16px;background:var(--seal);border-radius:3px;cursor:nwse-resize}
+.stamp .tag{position:absolute;top:-22px;left:-2px;background:var(--seal);color:#fff;font-size:11px;padding:2px 6px;border-radius:4px 4px 0 0;white-space:nowrap}
+.drop{flex:1;display:grid;place-items:center;text-align:center;padding:40px 20px;border:2px dashed var(--line);margin:20px;border-radius:12px;cursor:pointer}
+.drop.over{border-color:var(--navy2);background:var(--soft)}
+.drop h3{margin:12px 0 4px;font-size:22px;color:var(--navy2)}
+.hint{padding:8px 14px;font-size:13px;color:var(--mute);border-top:1px solid var(--line)}
+.result{border-left:4px solid var(--ok)}
+.kv{display:grid;grid-template-columns:8.5em minmax(0,1fr);gap:4px 10px;font-size:13px}.kv dt{color:var(--mute)}.kv dd{margin:0;overflow-wrap:anywhere}
+.sig{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px;border-left:6px solid var(--line)}
+.sig.ok{border-left-color:var(--ok)}.sig.warn{border-left-color:var(--warn)}.sig.bad{border-left-color:var(--bad)}
+.sig h3{margin:0 0 2px;font-size:18px}.sig .st{font-weight:600;margin-bottom:10px}
+.sig.ok .st{color:var(--ok)}.sig.warn .st{color:var(--warn)}.sig.bad .st{color:var(--bad)}
+.vwrap{max-width:900px;margin:0 auto;padding:20px max(3vw,16px)}
+.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ink);color:var(--panel);padding:10px 16px;border-radius:8px;max-width:min(560px,90vw);z-index:9;box-shadow:0 4px 18px rgba(0,0,0,.3);opacity:0;pointer-events:none;transition:opacity .2s}
+.toast.show{opacity:1}.toast.err{background:var(--bad);color:#fff}
+[hidden]{display:none!important}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="13" fill="#c8322b"/><path d="M7 17c3-7 5 2 7-3s3 4 7-2" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round"/><path d="M8 21h12" stroke="#fff" stroke-width="1.5"/></svg>SignDesk</div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" id="tab-sign" aria-selected="true">Sign</button>
+    <button role="tab" id="tab-verify" aria-selected="false">Verify</button>
+  </nav>
+  <div class="who"><button class="btn" id="installBtn" hidden style="min-height:34px;padding:4px 12px;background:#fff;color:#1F4E78;border:0">Install as Mac app</button><span class="dot" id="whoDot"></span><span id="whoText">No signing certificate loaded</span></div>
+</header>
+
+<section id="view-sign">
+<main>
+  <aside>
+    <div class="card" id="idCard">
+      <h2><span class="n" id="n1">1</span>Signing certificate</h2>
+      <div id="idNone">
+        <div class="seg" role="group"><button id="idModeOpen" aria-pressed="true">Open .p12 / .pfx</button><button id="idModeNew" aria-pressed="false">Create new</button></div>
+        <div id="idOpen">
+          <label for="p12File">Certificate file</label>
+          <input type="file" id="p12File" accept=".p12,.pfx,application/x-pkcs12">
+          <label for="p12Pass">Password</label>
+          <input type="password" id="p12Pass" autocomplete="current-password">
+          <button class="btn primary" id="p12Load" style="width:100%;margin-top:10px">Unlock certificate</button>
+          <p class="muted">Use the file from your CA or one created here. The key is unlocked in memory only and is gone when you close this page.</p>
+        </div>
+        <div id="idNew" hidden>
+          <label for="nCN">Full name</label><input type="text" id="nCN" autocomplete="name">
+          <div class="row"><div><label for="nO">Organisation</label><input type="text" id="nO" autocomplete="organization"></div><div style="flex:0 0 80px"><label for="nC">Country</label><input type="text" id="nC" value="TZ" maxlength="2"></div></div>
+          <label for="nE">Email</label><input type="email" id="nE" autocomplete="email">
+          <div class="row"><div><label for="nP">Password for the key file</label><input type="password" id="nP" autocomplete="new-password"></div><div style="flex:0 0 90px"><label for="nY">Valid (yrs)</label><input type="number" id="nY" value="3" min="1" max="10"></div></div>
+          <button class="btn primary" id="nGo" style="width:100%;margin-top:10px">Create and save key file</button>
+          <p class="muted">Creates an RSA-2048 key and a self-signed certificate, then saves it as a password-protected .p12. Keep that file safe: anyone with it and the password can sign as you.</p>
+        </div>
+      </div>
+      <div id="idHave" hidden>
+        <div class="idbox">
+          <div class="cn" id="idCN"></div>
+          <div id="idOrg" class="muted"></div>
+          <div id="idBadges"></div>
+          <div class="fp" id="idFP" style="margin-top:6px"></div>
+        </div>
+        <div class="row" style="margin-top:10px"><button class="btn" id="idCer">Export public .cer</button><button class="btn" id="idP12" hidden>Save .p12 again</button></div>
+        <button class="link" id="idSwitch">Use a different certificate</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span class="n" id="n2">2</span>Your signature</h2>
+      <div class="seg" role="group" id="sigModes"><button data-m="draw" aria-pressed="true">Draw</button><button data-m="type" aria-pressed="false">Type</button><button data-m="upload" aria-pressed="false">Upload</button></div>
+      <div id="m-draw">
+        <canvas id="pad" aria-label="Signature drawing area"></canvas>
+        <div class="row" style="margin-top:8px"><div class="swatches" id="inks"><button aria-label="Navy ink" data-c="#1F4E78" aria-pressed="true" style="background:#1F4E78"></button><button aria-label="Blue ink" data-c="#1d4ed8" aria-pressed="false" style="background:#1d4ed8"></button><button aria-label="Black ink" data-c="#111111" aria-pressed="false" style="background:#111"></button></div><button class="btn" id="padUndo" style="flex:none">Undo</button><button class="btn" id="padClear" style="flex:none">Clear</button></div>
+      </div>
+      <div id="m-type" hidden>
+        <label for="typed">Name as signature</label><input type="text" id="typed">
+        <div class="fonts" id="fontList" style="margin-top:8px"></div>
+      </div>
+      <div id="m-upload" hidden>
+        <label for="upImg">Signature image (PNG or JPG)</label><input type="file" id="upImg" accept="image/png,image/jpeg">
+        <label class="check"><input type="checkbox" id="upClean" checked>Remove white paper background</label>
+      </div>
+      <div class="preview" id="sigPrev"><span class="muted">Your signature will appear here</span></div>
+      <label class="check"><input type="checkbox" id="showText" checked>Add signer name and date beside the signature</label>
+      <label class="check"><input type="checkbox" id="remember">Remember this signature image on this computer</label>
+    </div>
+
+    <div class="card">
+      <h2><span class="n">3</span>Details</h2>
+      <label for="reason">Reason</label>
+      <select id="reason"><option>I approve this document</option><option>I am the author of this document</option><option>I have reviewed this document</option><option>I agree to the terms</option><option value="">No reason</option></select>
+      <label for="loc">Location</label><input type="text" id="loc" value="Dar es Salaam, Tanzania">
+      <label for="contact">Contact</label><input type="text" id="contact" placeholder="Email or phone (optional)">
+      <div id="saveRow" hidden><label for="saveDir">Save files to</label><input type="text" id="saveDir" value="~/Documents/SignDesk"></div>
+      <div style="margin-top:14px"><button class="btn seal" id="signBtn" disabled>Sign and save</button></div>
+      <p class="muted" id="signHint">Load a certificate, a PDF and your signature, then click on the page where it should go.</p>
+      <button class="link" id="invisible" disabled>Sign without a visible stamp</button>
+    </div>
+
+    <div class="card result" id="resultCard" hidden>
+      <h2>Signed</h2>
+      <dl class="kv" id="resultKv"></dl>
+      <div class="row" style="margin-top:10px"><button class="btn" id="dlAgain">Save again</button><button class="btn" id="showBtn" hidden>Show in Finder</button><button class="btn" id="copyAudit">Copy audit record</button></div>
+      <button class="link" id="goVerify">Check it in Verify</button>
+    </div>
+  </aside>
+
+  <section class="viewer">
+    <div class="vbar" id="vbar" hidden>
+      <span class="name" id="docName"></span>
+      <span class="pg"><button class="btn" id="prev" aria-label="Previous page">‹</button><span id="pgLbl">1 / 1</span><button class="btn" id="next" aria-label="Next page">›</button></span>
+      <button class="btn" id="closeDoc" style="min-height:36px;padding:4px 12px">Close</button>
+    </div>
+    <label class="drop" id="drop">
+      <input type="file" id="pdfFile" accept="application/pdf,.pdf" hidden>
+      <div><svg width="64" height="76" viewBox="0 0 64 76" aria-hidden="true"><path d="M4 2h38l18 18v54H4z" fill="var(--soft)" stroke="var(--navy2)" stroke-width="3"/><path d="M42 2v18h18" fill="none" stroke="var(--navy2)" stroke-width="3"/><path d="M14 56c5-10 8 3 11-4s5 5 10-2" stroke="#c8322b" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M14 64h30" stroke="var(--navy2)" stroke-width="2"/></svg>
+      <h3>Drop a PDF here</h3><div class="muted">or click to choose one. It is processed on this computer and never uploaded.</div></div>
+    </label>
+    <div class="stage" id="stage" hidden><div class="paper" id="paper"><canvas id="pageCanvas"></canvas></div></div>
+    <div class="hint" id="vhint" hidden>Click the page to place your signature. Drag the box to move it, and drag the red corner to resize it.</div>
+  </section>
+</main>
+</section>
+
+<section id="view-verify" hidden>
+  <div class="vwrap">
+    <label class="drop" id="vdrop" style="margin:0 0 16px;min-height:200px">
+      <input type="file" id="vFile" accept="application/pdf,.pdf" hidden>
+      <div><h3>Drop a signed PDF to check it</h3><div class="muted">Checks each signature's mathematics, whether the document changed after signing, and who signed.</div></div>
+    </label>
+    <div id="vOut"></div>
+    <p class="muted">This check confirms the signature is mathematically valid and the signed bytes are unchanged. It does not consult a certificate authority trust list. Confirm a signer by comparing the certificate fingerprint with one they gave you, then mark it as known.</p>
+  </div>
+</section>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+%%SCRIPTS%%
+</body>
+</html>
