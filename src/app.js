@@ -45,6 +45,7 @@
     if (!window.claude || !window.claude.use) return;
     try { desktop = await window.claude.use('desktop'); } catch (e) { desktop = null; }
     try { dl = await window.claude.use('downloads'); } catch (e) { dl = null; }
+    if (desktop?.childProcess) { $('tsHint').textContent = ''; if (store.get('ts') !== false) $('tsOn').checked = true; }
     if (desktop?.fs) {
       $('saveRow').hidden = false;
       const sd = store.get('saveDir'); if (sd) $('saveDir').value = sd;
@@ -234,8 +235,22 @@
   async function pickPdf(f) {
     if (!f) return;
     if (!/\.pdf$/i.test(f.name) && f.type !== 'application/pdf') return toast('That is not a PDF file.', true);
-    try { $('resultCard').hidden = true; await loadPdf(await readFile(f), f.name); } catch (e) { console.error(e); toast(e.name === 'PasswordException' ? 'This PDF is password-protected. Remove the password first, then sign.' : 'Could not open that PDF: ' + e.message, true); }
+    try { $('resultCard').hidden = true; await openBytes(await readFile(f), f.name); } catch (e) { console.error(e); toast('Could not open that PDF: ' + e.message, true); }
   }
+  // Encrypted PDFs are decrypted to an unprotected working copy before signing.
+  let pendingEnc = null;
+  async function openBytes(bytes, name) {
+    if (!C.isEncrypted(bytes)) return loadPdf(bytes, name);
+    try { const plain = await C.decryptPdf(bytes, ''); await loadPdf(plain, name); toast('This PDF had restrictions. SignDesk opened an unrestricted copy to sign; your original is unchanged.'); }
+    catch (e) { if (e.code !== 'PASSWORD') throw e; pendingEnc = { bytes, name }; showPw(true); }
+  }
+  function showPw(on, msg) { $('pwBox').hidden = !on; $('drop').hidden = on || !!S.pdf; if (msg) $('pwMsg').textContent = msg; if (on) { $('pdfPass').value = ''; $('pdfPass').focus(); } }
+  $('pwGo').onclick = () => busy($('pwGo'), 'Unlocking…', async () => {
+    try { const plain = await C.decryptPdf(pendingEnc.bytes, $('pdfPass').value); showPw(false); await loadPdf(plain, pendingEnc.name); pendingEnc = null; toast('Unlocked. The signed file will be an unprotected copy.'); }
+    catch (e) { if (e.code === 'PASSWORD') { $('pwMsg').textContent = e.message; $('pdfPass').select(); } else throw e; }
+  });
+  $('pdfPass').onkeydown = (e) => { if (e.key === 'Enter') $('pwGo').click(); };
+  $('pwCancel').onclick = () => { pendingEnc = null; showPw(false); $('pdfFile').value = ''; };
   $('pdfFile').onchange = (e) => pickPdf(e.target.files[0]);
   for (const [zone, cb] of [[$('drop'), pickPdf], [$('vdrop'), verifyFile]]) {
     zone.ondragover = (e) => { e.preventDefault(); zone.classList.add('over'); };
@@ -302,10 +317,29 @@
     const rect = { x: px - w / 2, y: py - h / 2, w, h };
     S.place = { page: S.page, rect };
     const c = cssRect(rect); c.left = Math.min(Math.max(0, c.left), S.vp.width - c.w); c.top = Math.min(Math.max(0, c.top), S.vp.height - c.h); S.place.rect = pdfRect(c);
-    if (S.rot) toast('This page is rotated. The stamp will be placed here but may print rotated in other viewers.');
     drawStamp(); refresh();
   };
   for (const id of ['showText', 'reason', 'loc']) $(id).addEventListener('change', drawStamp);
+
+  // ---------- timestamps ----------
+  function tsaTransport(url) {
+    return async (req) => {
+      if (desktop?.childProcess && await canWriteDisk()) {
+        const tmp = await desktop.os.tmpdir(); const q = `${tmp}/signdesk-${Date.now()}.tsq`; const r = q.replace(/\.tsq$/, '.tsr');
+        await desktop.fs.writeFile(q, req);
+        const res = await desktop.childProcess.exec(`/usr/bin/curl -sS -f -m 25 -H 'Content-Type: application/timestamp-query' --data-binary @'${q}' -o '${r}' '${url}'`);
+        if (res.code !== 0) throw new Error('The timestamp server did not answer (' + (res.stderr || 'code ' + res.code).trim() + '). Check your internet connection or pick another server.');
+        const b = await desktop.fs.readFile(r); desktop.fs.rm(q).catch(() => {}); desktop.fs.rm(r).catch(() => {}); return b;
+      }
+      let resp;
+      try { resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/timestamp-query' }, body: req }); }
+      catch (e) { throw new Error('This window cannot reach timestamp servers. Use the installed Mac app, or untick "Add a trusted timestamp".'); }
+      if (!resp.ok) throw new Error('Timestamp server error ' + resp.status);
+      return new Uint8Array(await resp.arrayBuffer());
+    };
+  }
+  $('tsOn').onchange = () => store.set('ts', $('tsOn').checked);
+  $('tsaUrl').onchange = () => store.set('tsa', $('tsaUrl').value);
 
   // ---------- sign ----------
   async function sign(visible) {
@@ -315,13 +349,14 @@
     const res = await C.signPdf(S.pdf, {
       identity: S.id, page: visible ? S.place.page : 0, rect: visible ? S.place.rect : null, png: visible ? S.sigPng : null,
       showText: $('showText').checked, reason: $('reason').value, location: $('loc').value.trim(), contact: $('contact').value.trim(), when,
+      timestamp: $('tsOn').checked ? tsaTransport($('tsaUrl').value) : null,
     });
     const name = S.pdfName.replace(/(-signed)?\.pdf$/i, '') + '-signed.pdf';
     const c = S.id.cert;
     S.last = { ...res, name, when, signer: C.label(c.subject), path: null };
     try { S.last.path = await saveFile(res.pdf, name); } catch (e) { toast(e.message + ' Use "Save again" to retry.', true); }
     $('showBtn').hidden = !S.last.path;
-    const rows = [['File', name], ['Signed by', C.label(c.subject) + (c.subject.O ? ', ' + c.subject.O : '')], ['Time', fmtTime(when)], ['Field', res.field], ['Original SHA-256', res.originalSha256], ['Signed SHA-256', res.signedSha256]];
+    const rows = [['File', name], ['Signed by', C.label(c.subject) + (c.subject.O ? ', ' + c.subject.O : '')], ['Time', fmtTime(when) + ($('tsOn').checked ? ' (timestamped)' : '')], ['Field', res.field], ['Original SHA-256', res.originalSha256], ['Signed SHA-256', res.signedSha256]];
     $('resultKv').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd${/SHA/.test(k) ? ' class="fp"' : ''}>${esc(v)}</dd>`).join('');
     $('resultCard').hidden = false;
     await loadPdf(res.pdf, name, true);
@@ -340,40 +375,80 @@
   };
   $('goVerify').onclick = () => { showTab('verify'); if (S.last) runVerify(S.last.pdf, S.last.name); };
 
+  // ---------- trust store ----------
+  let sysRoots = null;
+  const b64 = (u) => { let x = ''; for (let i = 0; i < u.length; i += 0x8000) x += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(x); };
+  async function userAnchors() { return (await Promise.all((store.get('trust') || []).map((t) => C.parseCert(b64u8(t.der)).catch(() => null)))).filter(Boolean); }
+  async function systemRoots() {
+    if (sysRoots) return sysRoots;
+    if (!desktop?.childProcess || !(await canWriteDisk())) return [];
+    try {
+      const f = (await desktop.os.tmpdir()) + '/signdesk-roots.pem';
+      await desktop.childProcess.exec(`/usr/bin/security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain > '${f}'`);
+      sysRoots = await C.readCerts(new TextEncoder().encode(await desktop.fs.readFile(f, 'utf8')));
+    } catch (e) { sysRoots = []; }
+    return sysRoots;
+  }
+  async function addTrust(certs) {
+    const t = store.get('trust') || [];
+    for (const c of certs) if (!t.some((x) => x.fp === c.sha256)) t.push({ fp: c.sha256, cn: C.label(c.subject), der: b64(c.der) });
+    store.set('trust', t); await renderTrust();
+  }
+  async function renderTrust() {
+    const t = store.get('trust') || [];
+    $('trustSummary').textContent = `${t.length} added by you` + (sysRoots ? ` · ${sysRoots.length} macOS system roots` : desktop?.childProcess ? ' · macOS system roots load when you verify' : ' · install the Mac app to also use the macOS system roots');
+    $('trustList').innerHTML = t.map((x) => `<div class="row" style="padding:6px 0;border-top:1px solid var(--line)"><div><b>${esc(x.cn)}</b><div class="fp">${esc(x.fp)}</div></div><button class="link" style="flex:none" data-rm="${esc(x.fp)}">Remove</button></div>`).join('');
+  }
+  $('trustList').onclick = (e) => { const b = e.target.closest('[data-rm]'); if (!b) return; store.set('trust', (store.get('trust') || []).filter((x) => x.fp !== b.dataset.rm)); renderTrust(); if (lastV) runVerify(...lastV); };
+  $('trustFile').onchange = async (e) => {
+    try { const all = []; for (const f of e.target.files) all.push(...(await C.readCerts(await readFile(f)))); if (!all.length) throw new Error('No certificate found in that file.'); await addTrust(all); toast(`Added ${all.length} certificate${all.length > 1 ? 's' : ''} to your trusted list.`); if (lastV) runVerify(...lastV); }
+    catch (err) { toast(err.message, true); } e.target.value = '';
+  };
+
   // ---------- verify ----------
   $('vFile').onchange = (e) => verifyFile(e.target.files[0]);
-  async function verifyFile(f) { if (!f) return; try { runVerify(await readFile(f), f.name); } catch (e) { toast(e.message, true); } }
+  async function verifyFile(f) { if (!f) return; try { await runVerify(await readFile(f), f.name); } catch (e) { toast(e.message, true); } }
+  let lastV = null, vCerts = {};
   async function runVerify(bytes, name) {
+    lastV = [bytes, name];
     $('vOut').innerHTML = '<p class="muted">Checking…</p>';
-    const v = await C.verifyPdf(bytes); const known = store.get('known') || [];
+    const anchors = [...(await userAnchors()), ...(await systemRoots())]; renderTrust();
+    const v = await C.verifyPdf(bytes, { anchors }); vCerts = {};
     if (!v.count) { $('vOut').innerHTML = `<div class="sig bad"><h3>${esc(name)}</h3><div class="st">No digital signatures found in this file.</div><p class="muted">A picture of a signature without a certificate is not a digital signature.</p></div>`; return; }
-    const maxEnd = Math.max(...v.signatures.map((s) => s.byteRange[2] + s.byteRange[3]));
+    const last = v.signatures[v.signatures.length - 1];
     const html = v.signatures.map((s, i) => {
-      let cls = 'ok', st;
+      let cls = 'ok', st; const notes = [];
+      const trusted = s.chain && s.chain.trusted;
       if (s.error) { cls = 'bad'; st = 'Could not check this signature: ' + s.error; }
       else if (!s.signatureValid || !s.integrity) { cls = 'bad'; st = 'Invalid: the signed content was changed, or the signature is damaged.'; }
-      else if (s.coversWholeFile) st = 'Valid. The document has not changed since this signature.';
-      else if (i < v.signatures.length - 1 && maxEnd === bytes.length && v.signatures[v.signatures.length - 1].coversWholeFile) st = 'Valid. Later signatures were added after this one.';
-      else { cls = 'warn'; st = `Valid for the version that was signed, but ${s.appendedBytes} bytes were added afterwards. Open it in Acrobat to see what changed.`; }
-      const c = s.cert; const isKnown = c && known.some((k) => k.fp === c.sha256);
-      const badges = c ? [
-        c.selfSigned ? '<span class="badge warn">Self-signed certificate</span>' : `<span class="badge">Issued by ${esc(C.label(c.issuer))}</span>`,
-        isKnown ? '<span class="badge ok">Known signer</span>' : '',
-        s.certValidAtSigning === false ? '<span class="badge warn">Certificate not valid at signing time</span>' : '',
-      ].join('') : '';
-      const rows = c ? [['Signer', C.label(c.subject)], ['Organisation', c.subject.O], ['Email', c.subject.E], ['Signed at', fmtTime(s.signingTime || s.claimedTime)], ['Reason', s.reason], ['Location', s.location],
-        ['Certificate', `${fmtDate(c.notBefore)} to ${fmtDate(c.notAfter)}`], ['Algorithm', `${s.hash} with ${c.keyType === 'RSA' ? 'RSA' : 'ECDSA'}`], ['Format', s.subFilter]] : [['Signer name', s.name]];
-      return `<div class="sig ${cls}"><h3>Signature ${i + 1}${c ? ' — ' + esc(C.label(c.subject)) : ''}</h3><div class="st">${esc(st)}</div>
+      else {
+        st = trusted ? 'Valid and trusted.' : 'Valid signature, but the signer is not confirmed.';
+        if (!trusted) { cls = 'warn'; notes.push(...(s.chain ? s.chain.problems : [])); }
+        if (s.coversWholeFile) notes.unshift('The document has not changed since this signature.');
+        else if (s !== last && last.coversWholeFile && !last.error) notes.unshift('Later signatures were added after this one.');
+        else { cls = 'warn'; notes.unshift(`${s.appendedBytes} bytes were added after signing. Open it in Acrobat to see what changed.`); }
+      }
+      const c = s.cert; if (c) vCerts[c.sha256] = c;
+      const ts = s.timestamp;
+      const tsLine = s.docTimestamp ? null : !ts ? 'None: the signing time comes from the signer\'s own computer clock.' : !ts.valid ? 'Present but invalid' + (ts.error ? ': ' + ts.error : '') : `${fmtTime(ts.time)} from ${ts.tsa}` + (ts.chain && ts.chain.trusted ? ' (trusted)' : ' (timestamp authority not in your trusted list)');
+      const top = s.chain && s.chain.chain[s.chain.chain.length - 1];
+      if (top) vCerts[top.sha256] = top;
+      const rows = c ? [['Signer', C.label(c.subject)], ['Organisation', c.subject.O], ['Email', c.subject.E], ['Signed at', fmtTime(ts && ts.valid ? ts.time : s.signingTime || s.claimedTime)], ['Timestamp', tsLine], ['Reason', s.reason], ['Location', s.location],
+        ['Chain', s.chain ? s.chain.chain.map((x) => C.label(x.subject)).join(' → ') : ''], ['Certificate', `${fmtDate(c.notBefore)} to ${fmtDate(c.notAfter)}`],
+        ['Algorithm', `${s.hash} with ${s.algo ? { pkcs1: 'RSA', pss: 'RSA-PSS', ecdsa: 'ECDSA' }[s.algo.type] : c.keyType}`], ['Format', s.subFilter]] : [['Signer name', s.name]];
+      const yours = (store.get('trust') || []).map((x) => x.fp);
+      const btns = c && !s.error ? [
+        !trusted && !yours.includes(c.sha256) ? `<button class="link" data-trust="${esc(c.sha256)}">Trust this signer's certificate</button>` : '',
+        !trusted && top && top !== c && top.selfSigned ? `<button class="link" data-trust="${esc(top.sha256)}">Trust root "${esc(C.label(top.subject))}"</button>` : '',
+      ].join(' ') : '';
+      return `<div class="sig ${cls}"><h3>${esc(s.docTimestamp ? 'Document timestamp' : 'Signature ' + (i + 1))}${c ? ' — ' + esc(C.label(c.subject)) : ''}</h3><div class="st">${esc(st)}</div>
+        ${notes.length ? `<ul style="margin:0 0 10px;padding-left:18px">${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
         <dl class="kv">${rows.filter((r) => r[1]).map(([k, val]) => `<dt>${esc(k)}</dt><dd>${esc(val)}</dd>`).join('')}${c ? `<dt>Fingerprint</dt><dd class="fp">${esc(c.sha256)}</dd>` : ''}</dl>
-        <div>${badges}</div>${c ? `<button class="link" data-fp="${esc(c.sha256)}" data-cn="${esc(C.label(c.subject))}">${isKnown ? 'Remove from known signers' : 'Mark this certificate as a known signer'}</button>` : ''}</div>`;
+        <div>${c && c.selfSigned ? '<span class="badge warn">Self-signed certificate</span>' : ''}${s.certValidAtSigning === false ? '<span class="badge warn">Certificate not valid at signing time</span>' : ''}</div>${btns}</div>`;
     }).join('');
     $('vOut').innerHTML = `<p class="muted">${esc(name)} · ${v.count} signature${v.count > 1 ? 's' : ''} · file SHA-256 <span class="fp">${esc(v.sha256)}</span></p>` + html;
-    $('vOut').onclick = (e) => {
-      const b = e.target.closest('button[data-fp]'); if (!b) return; let k = store.get('known') || [];
-      k = k.some((x) => x.fp === b.dataset.fp) ? k.filter((x) => x.fp !== b.dataset.fp) : k.concat({ fp: b.dataset.fp, cn: b.dataset.cn });
-      store.set('known', k); runVerify(bytes, name);
-    };
   }
+  $('vOut').onclick = async (e) => { const b = e.target.closest('[data-trust]'); if (!b) return; const c = vCerts[b.dataset.trust]; if (!c) return; await addTrust([c]); toast(`"${C.label(c.subject)}" added to your trusted certificates.`); if (lastV) runVerify(...lastV); };
 
   // ---------- state ----------
   function refresh() {
@@ -390,6 +465,8 @@
   const saved = store.get('sig');
   if (saved) { $('remember').checked = true; const im = new Image(); im.onload = () => { const cv = document.createElement('canvas'); cv.width = im.width; cv.height = im.height; cv.getContext('2d').drawImage(im, 0, 0); setSignature(cv); }; im.src = saved; }
   for (const k of ['loc', 'contact']) { const v = store.get(k); if (v) $(k).value = v; $(k).addEventListener('change', () => store.set(k, $(k).value)); }
-  fontButtons(); sizePad(); refresh(); setupHost();
+  if (store.get('ts')) $('tsOn').checked = true; const tsa = store.get('tsa'); if (tsa) $('tsaUrl').value = tsa;
+  $('tsHint').textContent = '(needs the Mac app or internet access)';
+  fontButtons(); sizePad(); refresh(); renderTrust(); setupHost().then(renderTrust);
   if (!window.isSecureContext && location.protocol !== 'file:') toast('Open this page over https or as a local file: browser cryptography needs a secure context.', true);
 }

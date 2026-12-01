@@ -37,5 +37,23 @@ async function samplePdf(objectStreams) {
     const t = Uint8Array.from(s1.pdf); const at = Buffer.from(t).indexOf('Test contract'); if (at > 0) { t[at + 1] ^= 1; const vt = await C.verifyPdf(t); assert.strictEqual(vt.signatures[0].integrity, false); }
     console.log(`ok - ${os ? 'xref-stream' : 'classic'} PDF: two signatures valid, tampering detected`);
   }
+  // Fixtures made with qpdf and OpenSSL (see test/fixtures)
+  const fs = require('fs'); const fx = (f) => fs.readFileSync(__dirname + '/fixtures/' + f);
+  for (const f of ['aes256-userpw.pdf', 'rc4-128-userpw.pdf']) {
+    assert.ok(C.isEncrypted(fx(f)));
+    await assert.rejects(C.decryptPdf(fx(f), 'bad'), (e) => e.code === 'PASSWORD');
+    for (const pw of ['user', 'owner']) { const plain = await C.decryptPdf(fx(f), pw); assert.ok(!C.isEncrypted(plain)); assert.strictEqual((await PDFDocument.load(plain)).getPageCount(), 2); }
+    console.log('ok - decrypts ' + f + ' with user and owner passwords');
+  }
+  const root = (await C.readCerts(fx('test-root-ca.crt')))[0];
+  const noTrust = (await C.verifyPdf(fx('chain-timestamped.pdf'))).signatures[0];
+  assert.ok(noTrust.integrity && noTrust.signatureValid && !noTrust.chain.trusted && noTrust.timestamp.valid);
+  const withTrust = (await C.verifyPdf(fx('chain-timestamped.pdf'), { anchors: [root] })).signatures[0];
+  assert.ok(withTrust.chain.trusted && withTrust.chain.chain.length === 3 && withTrust.timestamp.chain.trusted);
+  console.log('ok - chain to trusted root and RFC 3161 timestamp');
+  for (const [f, type] of [['openssl-rsa-pss.pdf', 'pss'], ['openssl-ecdsa-p384.pdf', 'ecdsa']]) {
+    const s = (await C.verifyPdf(fx(f))).signatures[0]; assert.ok(s.integrity && s.signatureValid && s.algo.type === type, f);
+  }
+  console.log('ok - verifies OpenSSL RSA-PSS and ECDSA P-384 signatures');
   console.log('all tests passed');
 })().catch((e) => { console.error(e); process.exit(1); });

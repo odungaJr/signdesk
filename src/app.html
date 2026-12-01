@@ -164,6 +164,8 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
       <select id="reason"><option>I approve this document</option><option>I am the author of this document</option><option>I have reviewed this document</option><option>I agree to the terms</option><option value="">No reason</option></select>
       <label for="loc">Location</label><input type="text" id="loc" value="Dar es Salaam, Tanzania">
       <label for="contact">Contact</label><input type="text" id="contact" placeholder="Email or phone (optional)">
+      <label class="check"><input type="checkbox" id="tsOn">Add a trusted timestamp <span class="muted" id="tsHint"></span></label>
+      <select id="tsaUrl" aria-label="Timestamp server" style="margin-top:6px"><option value="http://timestamp.digicert.com">DigiCert (trusted by Adobe)</option><option value="http://timestamp.sectigo.com">Sectigo (trusted by Adobe)</option><option value="https://freetsa.org/tsr">FreeTSA (free, not in Adobe's list)</option></select>
       <div id="saveRow" hidden><label for="saveDir">Save files to</label><input type="text" id="saveDir" value="~/Documents/SignDesk"></div>
       <div style="margin-top:14px"><button class="btn seal" id="signBtn" disabled>Sign and save</button></div>
       <p class="muted" id="signHint">Load a certificate, a PDF and your signature, then click on the page where it should go.</p>
@@ -189,6 +191,11 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
       <div><svg width="64" height="76" viewBox="0 0 64 76" aria-hidden="true"><path d="M4 2h38l18 18v54H4z" fill="var(--soft)" stroke="var(--navy2)" stroke-width="3"/><path d="M42 2v18h18" fill="none" stroke="var(--navy2)" stroke-width="3"/><path d="M14 56c5-10 8 3 11-4s5 5 10-2" stroke="#c8322b" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M14 64h30" stroke="var(--navy2)" stroke-width="2"/></svg>
       <h3>Drop a PDF here</h3><div class="muted">or click to choose one. It is processed on this computer and never uploaded.</div></div>
     </label>
+    <div id="pwBox" hidden style="padding:24px;max-width:440px;margin:20px auto;text-align:center">
+      <h3 style="color:var(--navy2);margin:0 0 6px">This PDF is password-protected</h3>
+      <p class="muted" id="pwMsg">Enter its password. SignDesk signs an unprotected copy; your original file is not changed.</p>
+      <input type="password" id="pdfPass" aria-label="PDF password" autocomplete="off"><div class="row" style="margin-top:10px"><button class="btn" id="pwCancel">Cancel</button><button class="btn primary" id="pwGo">Unlock</button></div>
+    </div>
     <div class="stage" id="stage" hidden><div class="paper" id="paper"><canvas id="pageCanvas"></canvas></div></div>
     <div class="hint" id="vhint" hidden>Click the page to place your signature. Drag the box to move it, and drag the red corner to resize it.</div>
   </section>
@@ -202,7 +209,13 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
       <div><h3>Drop a signed PDF to check it</h3><div class="muted">Checks each signature's mathematics, whether the document changed after signing, and who signed.</div></div>
     </label>
     <div id="vOut"></div>
-    <p class="muted">This check confirms the signature is mathematically valid and the signed bytes are unchanged. It does not consult a certificate authority trust list. Confirm a signer by comparing the certificate fingerprint with one they gave you, then mark it as known.</p>
+    <div class="card" id="trustCard">
+      <h2>Trusted certificates</h2>
+      <p class="muted" id="trustSummary"></p>
+      <div id="trustList"></div>
+      <label for="trustFile">Add a CA or signer certificate (.cer, .crt, .pem)</label><input type="file" id="trustFile" accept=".cer,.crt,.pem,.der" multiple>
+    </div>
+    <p class="muted">A signature is marked trusted when its certificate chain leads to a certificate in this list and every certificate was valid at signing time. Revocation (CRL/OCSP) is not checked, so for high-value documents also confirm the signer through a second channel.</p>
   </div>
 </section>
 

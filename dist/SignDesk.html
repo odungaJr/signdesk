@@ -164,6 +164,8 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
       <select id="reason"><option>I approve this document</option><option>I am the author of this document</option><option>I have reviewed this document</option><option>I agree to the terms</option><option value="">No reason</option></select>
       <label for="loc">Location</label><input type="text" id="loc" value="Dar es Salaam, Tanzania">
       <label for="contact">Contact</label><input type="text" id="contact" placeholder="Email or phone (optional)">
+      <label class="check"><input type="checkbox" id="tsOn">Add a trusted timestamp <span class="muted" id="tsHint"></span></label>
+      <select id="tsaUrl" aria-label="Timestamp server" style="margin-top:6px"><option value="http://timestamp.digicert.com">DigiCert (trusted by Adobe)</option><option value="http://timestamp.sectigo.com">Sectigo (trusted by Adobe)</option><option value="https://freetsa.org/tsr">FreeTSA (free, not in Adobe's list)</option></select>
       <div id="saveRow" hidden><label for="saveDir">Save files to</label><input type="text" id="saveDir" value="~/Documents/SignDesk"></div>
       <div style="margin-top:14px"><button class="btn seal" id="signBtn" disabled>Sign and save</button></div>
       <p class="muted" id="signHint">Load a certificate, a PDF and your signature, then click on the page where it should go.</p>
@@ -189,6 +191,11 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
       <div><svg width="64" height="76" viewBox="0 0 64 76" aria-hidden="true"><path d="M4 2h38l18 18v54H4z" fill="var(--soft)" stroke="var(--navy2)" stroke-width="3"/><path d="M42 2v18h18" fill="none" stroke="var(--navy2)" stroke-width="3"/><path d="M14 56c5-10 8 3 11-4s5 5 10-2" stroke="#c8322b" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M14 64h30" stroke="var(--navy2)" stroke-width="2"/></svg>
       <h3>Drop a PDF here</h3><div class="muted">or click to choose one. It is processed on this computer and never uploaded.</div></div>
     </label>
+    <div id="pwBox" hidden style="padding:24px;max-width:440px;margin:20px auto;text-align:center">
+      <h3 style="color:var(--navy2);margin:0 0 6px">This PDF is password-protected</h3>
+      <p class="muted" id="pwMsg">Enter its password. SignDesk signs an unprotected copy; your original file is not changed.</p>
+      <input type="password" id="pdfPass" aria-label="PDF password" autocomplete="off"><div class="row" style="margin-top:10px"><button class="btn" id="pwCancel">Cancel</button><button class="btn primary" id="pwGo">Unlock</button></div>
+    </div>
     <div class="stage" id="stage" hidden><div class="paper" id="paper"><canvas id="pageCanvas"></canvas></div></div>
     <div class="hint" id="vhint" hidden>Click the page to place your signature. Drag the box to move it, and drag the red corner to resize it.</div>
   </section>
@@ -202,7 +209,13 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
       <div><h3>Drop a signed PDF to check it</h3><div class="muted">Checks each signature's mathematics, whether the document changed after signing, and who signed.</div></div>
     </label>
     <div id="vOut"></div>
-    <p class="muted">This check confirms the signature is mathematically valid and the signed bytes are unchanged. It does not consult a certificate authority trust list. Confirm a signer by comparing the certificate fingerprint with one they gave you, then mark it as known.</p>
+    <div class="card" id="trustCard">
+      <h2>Trusted certificates</h2>
+      <p class="muted" id="trustSummary"></p>
+      <div id="trustList"></div>
+      <label for="trustFile">Add a CA or signer certificate (.cer, .crt, .pem)</label><input type="file" id="trustFile" accept=".cer,.crt,.pem,.der" multiple>
+    </div>
+    <p class="muted">A signature is marked trusted when its certificate chain leads to a certificate in this list and every certificate was valid at signing time. Revocation (CRL/OCSP) is not checked, so for high-value documents also confirm the signer through a second channel.</p>
   </div>
 </section>
 
@@ -318,7 +331,7 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
 
   const OID = {
     data: '1.2.840.113549.1.7.1', signedData: '1.2.840.113549.1.7.2', encryptedData: '1.2.840.113549.1.7.6',
-    rsa: '1.2.840.113549.1.1.1', sha256rsa: '1.2.840.113549.1.1.11', ec: '1.2.840.10045.2.1', ecdsa256: '1.2.840.10045.4.3.2',
+    rsa: '1.2.840.113549.1.1.1', rsaPss: '1.2.840.113549.1.1.10', tstInfo: '1.2.840.113549.1.9.16.1.4', tsToken: '1.2.840.113549.1.9.16.2.14', sha256rsa: '1.2.840.113549.1.1.11', ec: '1.2.840.10045.2.1', ecdsa256: '1.2.840.10045.4.3.2',
     sha1: '1.3.14.3.2.26', sha256: '2.16.840.1.101.3.4.2.1', sha384: '2.16.840.1.101.3.4.2.2', sha512: '2.16.840.1.101.3.4.2.3',
     contentType: '1.2.840.113549.1.9.3', messageDigest: '1.2.840.113549.1.9.4', signingTime: '1.2.840.113549.1.9.5',
     signingCertV2: '1.2.840.113549.1.9.16.2.47', friendlyName: '1.2.840.113549.1.9.20', localKeyId: '1.2.840.113549.1.9.21',
@@ -340,17 +353,45 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
   }
   async function parseCert(der) {
     der = u8(der);
-    const c = P(der); const [tbs] = kids(c); const t = kids(tbs); let i = t[0].tag === 0xa0 ? 1 : 0;
+    const c = P(der); const [tbs, sigAlgNode, sigBits] = kids(c); const t = kids(tbs); let i = t[0].tag === 0xa0 ? 1 : 0;
     const serial = t[i], issuer = t[i + 2], validity = kids(t[i + 3]), subject = t[i + 4], spki = t[i + 5];
     const algSeq = kids(kids(spki)[0]); const keyOid = oidOf(algSeq[0]);
+    let ca = false, ski = null;
+    const extNode = t.find((n) => n.tag === 0xa3);
+    if (extNode) for (const e of kids(kids(extNode)[0])) {
+      const ek = kids(e); const eo = oidOf(ek[0]); const v = val(ek[ek.length - 1]);
+      if (eo === '2.5.29.19') { const bc = kids(P(v)); ca = !!(bc[0] && bc[0].tag === 0x01 && val(bc[0])[0]); }
+      if (eo === '2.5.29.14') ski = new Uint8Array(val(P(v)));
+    }
     return {
       der, serial: hex(val(serial)), serialRaw: raw(serial), issuerRaw: raw(issuer), subjectRaw: raw(subject),
       subject: parseName(subject), issuer: parseName(issuer), notBefore: timeOf(validity[0]), notAfter: timeOf(validity[1]),
-      spki: raw(spki), keyType: keyOid === OID.ec ? 'EC' : keyOid === OID.rsa ? 'RSA' : keyOid,
+      spki: raw(spki), keyType: keyOid === OID.ec ? 'EC' : keyOid === OID.rsa || keyOid === OID.rsaPss ? 'RSA' : keyOid,
       curve: keyOid === OID.ec ? CURVE[oidOf(algSeq[1])] : null,
-      selfSigned: eq(raw(issuer), raw(subject)),
+      selfSigned: eq(raw(issuer), raw(subject)), ca, ski,
+      tbs: raw(tbs), sigAlg: sigAlgInfo(sigAlgNode, 'SHA-256'), sigValue: val(sigBits).subarray(1),
       sha256: hex(await digest('SHA-256', der)).toUpperCase().match(/../g).join(':'),
     };
+  }
+  // Signature algorithm → {type: pkcs1|pss|ecdsa, hash, saltLength}
+  function sigAlgInfo(node, fallbackHash) {
+    const k = kids(node); const oid = oidOf(k[0]);
+    const T = {
+      '1.2.840.113549.1.1.1': ['pkcs1', fallbackHash], '1.2.840.113549.1.1.5': ['pkcs1', 'SHA-1'], '1.2.840.113549.1.1.11': ['pkcs1', 'SHA-256'],
+      '1.2.840.113549.1.1.12': ['pkcs1', 'SHA-384'], '1.2.840.113549.1.1.13': ['pkcs1', 'SHA-512'],
+      '1.2.840.10045.4.1': ['ecdsa', 'SHA-1'], '1.2.840.10045.4.3.2': ['ecdsa', 'SHA-256'], '1.2.840.10045.4.3.3': ['ecdsa', 'SHA-384'],
+      '1.2.840.10045.4.3.4': ['ecdsa', 'SHA-512'], '1.2.840.10045.2.1': ['ecdsa', fallbackHash],
+    }[oid];
+    if (T) return { type: T[0], hash: T[1] };
+    if (oid === OID.rsaPss) {
+      let hash = 'SHA-1', saltLength = 20;
+      if (k[1] && k[1].tag === 0x30) for (const p of kids(k[1])) {
+        if (p.tag === 0xa0) hash = HASH[oidOf(kids(kids(p)[0])[0])] || hash;
+        if (p.tag === 0xa2) saltLength = intOf(kids(p)[0]);
+      }
+      return { type: 'pss', hash, saltLength };
+    }
+    return { type: 'unknown', oid };
   }
   const label = (n) => n.CN || n.O || n.E || 'Unknown';
 
@@ -422,16 +463,23 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
     const rs = new Uint8Array(await subtle().sign({ name: 'ECDSA', hash: 'SHA-256' }, key, data)); const h = rs.length / 2;
     return D.seq(D.int(rs.subarray(0, h)), D.int(rs.subarray(h)));
   }
-  async function verifyRaw(pubKeyOrNull, cert, sig, data, hash) {
+  async function verifySig(cert, sig, data, info) {
     if (cert.keyType === 'RSA') {
-      const k = await subtle().importKey('spki', cert.spki, { name: 'RSASSA-PKCS1-v1_5', hash }, false, ['verify']);
+      if (info.type === 'pss') {
+        const k = await subtle().importKey('spki', cert.spki, { name: 'RSA-PSS', hash: info.hash }, false, ['verify']);
+        return subtle().verify({ name: 'RSA-PSS', saltLength: info.saltLength }, k, sig, data);
+      }
+      if (info.type !== 'pkcs1') return false;
+      const k = await subtle().importKey('spki', cert.spki, { name: 'RSASSA-PKCS1-v1_5', hash: info.hash }, false, ['verify']);
       return subtle().verify('RSASSA-PKCS1-v1_5', k, sig, data);
     }
+    if (cert.keyType !== 'EC' || info.type !== 'ecdsa') return false;
     const k = await subtle().importKey('spki', cert.spki, { name: 'ECDSA', namedCurve: cert.curve }, false, ['verify']);
     const size = { 'P-256': 32, 'P-384': 48, 'P-521': 66 }[cert.curve];
     const [r, s] = kids(P(sig)).map((n) => { let b = val(n); while (b.length > size && b[0] === 0) b = b.subarray(1); return concat([new Uint8Array(size - b.length), b]); });
-    return subtle().verify({ name: 'ECDSA', hash }, k, concat([r, s]), data);
+    return subtle().verify({ name: 'ECDSA', hash: info.hash }, k, concat([r, s]), data);
   }
+  const verifyRaw = (_pub, cert, sig, data, hash) => verifySig(cert, sig, data, { type: cert.keyType === 'RSA' ? 'pkcs1' : 'ecdsa', hash });
 
   // ---------- DES / 3DES (needed for legacy PKCS#12 files) ----------
   const DES = (() => {
@@ -584,7 +632,7 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
   const pemCert = (der) => '-----BEGIN CERTIFICATE-----\n' + btoa(latin1(der)).match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
 
   // ---------- CMS SignedData (detached) ----------
-  async function buildCms(identity, contentDigest, when) {
+  async function buildCms(identity, contentDigest, when, tsa) {
     const certHash = await digest('SHA-256', identity.cert.der);
     const attrs = D.setOf([
       D.seq(D.oid(OID.contentType), D.set(D.oid(OID.data))),
@@ -595,7 +643,8 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
     const sig = await rawSign(identity.key, identity.kind, attrs);
     const signedAttrs = concat([[0xa0], attrs.subarray(1)]);
     const sigAlg = identity.kind === 'RSA' ? D.alg(OID.rsa) : D.alg(OID.ecdsa256, false);
-    const signerInfo = D.seq(D.int(1), D.seq(identity.cert.issuerRaw, identity.cert.serialRaw), D.alg(OID.sha256), signedAttrs, sigAlg, D.octet(sig));
+    const unsigned = tsa ? [D.ctx(1, D.seq(D.oid(OID.tsToken), D.set(await requestTimestamp(sig, tsa))))] : [];
+    const signerInfo = D.seq(D.int(1), D.seq(identity.cert.issuerRaw, identity.cert.serialRaw), D.alg(OID.sha256), signedAttrs, sigAlg, D.octet(sig), ...unsigned);
     const certs = D.ctx(0, identity.cert.der, ...identity.chain.map((c) => c.der));
     const sd = D.seq(D.int(1), D.set(D.alg(OID.sha256)), D.seq(D.oid(OID.data)), certs, D.set(signerInfo));
     return D.seq(D.oid(OID.signedData), D.ctx(0, sd));
@@ -635,7 +684,7 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
     const page = doc.getPage(opts.page || 0); const pageRef = page.ref;
 
     // Placeholder sizes: room for the CMS plus certificates.
-    const sigBytes = Math.max(8192, 4096 + id.cert.der.length + id.chain.reduce((a, c) => a + c.der.length, 0) * 1.1 | 0);
+    const sigBytes = Math.max(8192, 4096 + id.cert.der.length + id.chain.reduce((a, c) => a + c.der.length, 0) * 1.1 | 0) + (opts.timestamp ? 16384 : 0);
     const PH = '/**********';
     const sigDict = ctx.obj({
       Type: 'Sig', Filter: 'Adobe.PPKLite', SubFilter: 'adbe.pkcs7.detached',
@@ -676,7 +725,8 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
         opts.reason ? 'Reason: ' + opts.reason : null,
         opts.location ? 'Location: ' + opts.location : null,
       ].filter(Boolean).map((s) => safeText(font, s));
-      const W = r.w, H = r.h; const wide = W >= 2.2 * H;
+      const rot = ((page.getRotation().angle % 360) + 360) % 360;
+      const W = rot % 180 ? r.h : r.w, H = rot % 180 ? r.w : r.h; const wide = W >= 2.2 * H;
       let ib, tb; // image box, text box
       if (!lines.length) ib = { x: 0, y: 0, w: W, h: H };
       else if (!img) tb = { x: 2, y: 2, w: W - 4, h: H - 4 };
@@ -697,7 +747,8 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
         ops += 'ET\n';
       }
       const res = { Font: { F1: font.ref } }; if (img) res.XObject = { Img: img.ref };
-      const ap = ctx.flateStream(ops, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, W, H], Resources: res });
+      const M = { 0: [1, 0, 0, 1, 0, 0], 90: [0, 1, -1, 0, 0, 0], 180: [-1, 0, 0, -1, 0, 0], 270: [0, -1, 1, 0, 0, 0] }[rot] || [1, 0, 0, 1, 0, 0];
+      const ap = ctx.flateStream(ops, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, W, H], Matrix: M, Resources: res });
       widget.set(PDFName.of('AP'), ctx.obj({ N: ctx.register(ap) }));
     }
     const widgetRef = ctx.register(widget);
@@ -759,11 +810,161 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
     if (brText.length > slot) throw new Error('Internal: ByteRange too long');
     brText = brText.padEnd(slot, ' '); out.set(ascii(brText), sigStart + lb);
     const docHash = await digest('SHA-256', concat([out.subarray(0, a), out.subarray(b)]));
-    const cms = await buildCms(id, docHash, when);
+    const cms = opts._cms ? await opts._cms(concat([out.subarray(0, a), out.subarray(b)])) : await buildCms(id, docHash, when, opts.timestamp);
     const cmsHex = hex(cms).toUpperCase();
     if (cmsHex.length > sigBytes * 2) throw new Error('Internal: signature larger than reserved space');
     out.set(ascii(cmsHex), a + 1);
     return { pdf: out, field: fname, originalSha256: hex(await digest('SHA-256', original)), signedSha256: hex(await digest('SHA-256', out)), byteRange: br };
+  }
+
+  // ---------- Encrypted PDFs (Standard security handler, R2–R6) ----------
+  const md5 = (() => {
+    const K = new Int32Array(64); for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) | 0;
+    const S = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+    return (msg) => {
+      const n = msg.length; const len = (((n + 8) >> 6) + 1) * 64; const buf = new Uint8Array(len); buf.set(msg); buf[n] = 0x80;
+      const dv = new DataView(buf.buffer); dv.setUint32(len - 8, (n * 8) >>> 0, true); dv.setUint32(len - 4, Math.floor(n / 0x20000000), true);
+      let a0 = 0x67452301, b0 = 0xefcdab89 | 0, c0 = 0x98badcfe | 0, d0 = 0x10325476;
+      for (let off = 0; off < len; off += 64) {
+        let A = a0, B = b0, C = c0, Dd = d0;
+        for (let i = 0; i < 64; i++) {
+          let F, g;
+          if (i < 16) { F = (B & C) | (~B & Dd); g = i; } else if (i < 32) { F = (Dd & B) | (~Dd & C); g = (5 * i + 1) % 16; }
+          else if (i < 48) { F = B ^ C ^ Dd; g = (3 * i + 5) % 16; } else { F = C ^ (B | ~Dd); g = (7 * i) % 16; }
+          F = (F + A + K[i] + dv.getInt32(off + g * 4, true)) | 0; const sh = S[(i >> 4) * 4 + (i & 3)];
+          A = Dd; Dd = C; C = B; B = (B + ((F << sh) | (F >>> (32 - sh)))) | 0;
+        }
+        a0 = (a0 + A) | 0; b0 = (b0 + B) | 0; c0 = (c0 + C) | 0; d0 = (d0 + Dd) | 0;
+      }
+      const o = new Uint8Array(16); const ov = new DataView(o.buffer); [a0, b0, c0, d0].forEach((w, i) => ov.setInt32(i * 4, w, true)); return o;
+    };
+  })();
+  function rc4(key, data) {
+    const s = new Uint8Array(256); for (let i = 0; i < 256; i++) s[i] = i;
+    for (let i = 0, j = 0; i < 256; i++) { j = (j + s[i] + key[i % key.length]) & 255; [s[i], s[j]] = [s[j], s[i]]; }
+    const out = new Uint8Array(data.length);
+    for (let k = 0, i = 0, j = 0; k < data.length; k++) { i = (i + 1) & 255; j = (j + s[i]) & 255; [s[i], s[j]] = [s[j], s[i]]; out[k] = data[k] ^ s[(s[i] + s[j]) & 255]; }
+    return out;
+  }
+  // AES-CBC without padding, built on WebCrypto (which always pads).
+  async function aesNoPad(keyBytes, iv, data, encrypt) {
+    const k = await subtle().importKey('raw', keyBytes, 'AES-CBC', false, ['encrypt', 'decrypt']);
+    if (encrypt) return new Uint8Array(await subtle().encrypt({ name: 'AES-CBC', iv }, k, data)).subarray(0, data.length);
+    const last = data.subarray(data.length - 16);
+    const padBlock = new Uint8Array(await subtle().encrypt({ name: 'AES-CBC', iv: last }, k, new Uint8Array(16).fill(16))).subarray(0, 16);
+    return new Uint8Array(await subtle().decrypt({ name: 'AES-CBC', iv }, k, concat([data, padBlock])));
+  }
+  async function aesDecrypt(keyBytes, data) {
+    if (data.length < 32 || data.length % 16) return data.length <= 16 ? new Uint8Array(0) : data;
+    const iv = data.subarray(0, 16), body = data.subarray(16);
+    try { const k = await subtle().importKey('raw', keyBytes, 'AES-CBC', false, ['decrypt']); return new Uint8Array(await subtle().decrypt({ name: 'AES-CBC', iv }, k, body)); }
+    catch (e) { return aesNoPad(keyBytes, iv, body, false); }
+  }
+  const PADPW = unhex('28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A');
+  const pad32 = (pw) => concat([pw, PADPW]).subarray(0, 32);
+  async function hash2B(pw, salt, udata, r) {
+    let K = await digest('SHA-256', concat([pw, salt, udata]));
+    if (r < 6) return K;
+    let E = new Uint8Array(0);
+    for (let i = 0; i < 64 || E[E.length - 1] > i - 32; i++) {
+      const unit = concat([pw, K, udata]); const K1 = new Uint8Array(unit.length * 64); for (let j = 0; j < 64; j++) K1.set(unit, j * unit.length);
+      E = await aesNoPad(K.subarray(0, 16), K.subarray(16, 32), K1, true);
+      let sum = 0; for (let j = 0; j < 16; j++) sum += E[j];
+      K = await digest(['SHA-256', 'SHA-384', 'SHA-512'][sum % 3], E);
+    }
+    return K.subarray(0, 32);
+  }
+  const strBytes = (o) => (o && o.asBytes ? o.asBytes() : new Uint8Array(0));
+  const isEncrypted = (bytes) => /\/Encrypt\s+\d+\s+\d+\s+R/.test(latin1(u8(bytes)));
+
+  // Works out the file key from the /Encrypt dictionary; tries the password as user, then as owner password.
+  async function fileKey(enc, id0, password) {
+    const L = root.PDFLib || globalThis.PDFLib; const N = (k) => enc.lookup(L.PDFName.of(k));
+    const V = N('V') ? N('V').asNumber() : 0, R = N('R').asNumber();
+    const O = strBytes(N('O')), U = strBytes(N('U'));
+    if (R >= 5) {
+      const pw = te.encode(password).subarray(0, 127); const OE = strBytes(N('OE')), UE = strBytes(N('UE'));
+      if (eq(await hash2B(pw, U.subarray(32, 40), new Uint8Array(0), R), U.subarray(0, 32)))
+        return { key: await aesNoPad(await hash2B(pw, U.subarray(40, 48), new Uint8Array(0), R), new Uint8Array(16), UE, false), V, R };
+      const U48 = U.subarray(0, 48);
+      if (eq(await hash2B(pw, O.subarray(32, 40), U48, R), O.subarray(0, 32)))
+        return { key: await aesNoPad(await hash2B(pw, O.subarray(40, 48), U48, R), new Uint8Array(16), OE, false), V, R };
+      return null;
+    }
+    const n = R === 2 ? 5 : (N('Length') ? N('Length').asNumber() : 40) / 8;
+    const P = N('P').asNumber(); const pb = new Uint8Array(4); new DataView(pb.buffer).setInt32(0, P, true);
+    const em = N('EncryptMetadata'); const noMeta = R >= 4 && em && em.asBoolean && !em.asBoolean();
+    const keyFrom = (pw32) => { let h = md5(concat([pw32, O, pb, id0, noMeta ? [255, 255, 255, 255] : []])); if (R >= 3) for (let i = 0; i < 50; i++) h = md5(h.subarray(0, n)); return h.subarray(0, n); };
+    const userOk = (key) => {
+      if (R === 2) return eq(rc4(key, PADPW), U);
+      let x = rc4(key, md5(concat([PADPW, id0]))); for (let i = 1; i <= 19; i++) x = rc4(key.map((b) => b ^ i), x);
+      return eq(x.subarray(0, 16), U.subarray(0, 16));
+    };
+    const pw = ascii(password);
+    let key = keyFrom(pad32(pw)); if (userOk(key)) return { key, V, R, n };
+    let h = md5(pad32(pw)); if (R >= 3) for (let i = 0; i < 50; i++) h = md5(h); const ok = h.subarray(0, n);
+    let up = O; if (R === 2) up = rc4(ok, O); else for (let i = 19; i >= 0; i--) up = rc4(ok.map((b) => b ^ i), up);
+    key = keyFrom(up); if (userOk(key)) return { key, V, R, n };
+    return null;
+  }
+
+  // Returns an unencrypted copy of an encrypted PDF. Throws Error with .code = 'PASSWORD' when a password is needed or wrong.
+  async function decryptPdf(bytes, password = '') {
+    const L = root.PDFLib || globalThis.PDFLib; const { PDFDocument, PDFName, PDFDict, PDFArray, PDFRawStream, PDFString, PDFHexString, PDFObjectStreamParser, PDFParser } = L;
+    bytes = u8(bytes);
+    const origFor = PDFObjectStreamParser.forStream, origHdr = PDFParser.prototype.parseIndirectObjectHeader;
+    try {
+      // Pass 1: read the /Encrypt dictionary without touching (still encrypted) object streams.
+      PDFObjectStreamParser.forStream = () => ({ parseIntoContext: async () => {} });
+      const d1 = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false, throwOnInvalidObject: false });
+      const encRef = d1.context.trailerInfo.Encrypt; if (!encRef) return bytes;
+      const enc = d1.context.lookup(encRef, PDFDict);
+      const filter = enc.lookup(PDFName.of('Filter'));
+      if (!filter || filter.asString() !== '/Standard') throw new Error('This PDF uses certificate-based encryption, which SignDesk cannot open.');
+      const idArr = d1.context.trailerInfo.ID; const id0 = idArr ? strBytes(d1.context.lookup(idArr).get(0)) : new Uint8Array(0);
+      const fk = await fileKey(enc, id0, password);
+      if (!fk) { const e = new Error(password ? 'That password is not correct for this PDF.' : 'This PDF needs a password to open.'); e.code = 'PASSWORD'; throw e; }
+      // Crypt methods for strings and streams.
+      let strM = 'rc4', stmM = 'rc4';
+      if (fk.V >= 4) {
+        const cf = enc.lookup(PDFName.of('CF'));
+        const method = (nm) => { if (!nm || nm.asString() === '/Identity') return 'none'; const d = cf && cf.lookup(nm); const m = d && d.lookup(PDFName.of('CFM')); const v = m ? m.asString() : '/None'; return v === '/AESV2' ? 'aes' : v === '/AESV3' ? 'aes256' : v === '/V2' ? 'rc4' : 'none'; };
+        strM = method(enc.lookup(PDFName.of('StrF'))); stmM = method(enc.lookup(PDFName.of('StmF')));
+      }
+      const em = enc.lookup(PDFName.of('EncryptMetadata')); const encMeta = !(em && em.asBoolean && !em.asBoolean());
+      const objKey = (ref, aes) => fk.R >= 5 ? fk.key : md5(concat([fk.key, [ref.objectNumber & 255, (ref.objectNumber >> 8) & 255, (ref.objectNumber >> 16) & 255, ref.generationNumber & 255, (ref.generationNumber >> 8) & 255], aes ? ascii('sAlT') : []])).subarray(0, Math.min(fk.key.length + 5, 16));
+      const dec = async (ref, data, m) => m === 'none' ? data : m === 'rc4' ? rc4(objKey(ref, false), data) : aesDecrypt(objKey(ref, true), data);
+
+      // Pass 2: decrypt object streams as they are parsed; remember which objects were top-level.
+      const top = new Set(); let lastRef = null; const pending = [];
+      PDFParser.prototype.parseIndirectObjectHeader = function () { const r = origHdr.call(this); lastRef = r; top.add(r.tag); return r; };
+      PDFObjectStreamParser.forStream = (raw, tick) => {
+        const ref = lastRef;
+        return { parseIntoContext: async () => { raw.contents = await dec(ref, raw.contents, stmM); return origFor(raw, tick).parseIntoContext(); } };
+      };
+      const doc = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false, throwOnInvalidObject: false });
+      const ctx = doc.context; const encTag = encRef.tag;
+      async function walk(ref, o) {
+        if (o instanceof PDFDict) {
+          if (o.lookup(PDFName.of('Type')) === PDFName.of('Sig')) return; // signature /Contents is never encrypted
+          for (const [k, v] of o.entries()) { if (v instanceof PDFString || v instanceof PDFHexString) o.set(k, PDFHexString.of(hex(await dec(ref, strBytes(v), strM)))); else await walk(ref, v); }
+        } else if (o instanceof PDFArray) {
+          for (let i = 0; i < o.size(); i++) { const v = o.get(i); if (v instanceof PDFString || v instanceof PDFHexString) o.set(i, PDFHexString.of(hex(await dec(ref, strBytes(v), strM)))); else await walk(ref, v); }
+        }
+      }
+      for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
+        if (!top.has(ref.tag) || ref.tag === encTag) continue;
+        if (obj instanceof PDFRawStream) {
+          const type = obj.dict.lookup(PDFName.of('Type'));
+          if (type === PDFName.of('XRef')) continue;
+          if (!(type === PDFName.of('Metadata') && !encMeta)) obj.contents = await dec(ref, obj.contents, stmM);
+          await walk(ref, obj.dict);
+        } else await walk(ref, obj);
+      }
+      ctx.trailerInfo.Encrypt = undefined;
+      ctx.delete(encRef);
+      return await doc.save({ useObjectStreams: false });
+    } finally { PDFObjectStreamParser.forStream = origFor; PDFParser.prototype.parseIndirectObjectHeader = origHdr; }
   }
 
   // ---------- Verification ----------
@@ -786,8 +987,92 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
     return new Date(t);
   }
 
-  async function verifyPdf(bytes) {
-    bytes = u8(bytes); const s = latin1(bytes); const results = [];
+  // Parses and checks a CMS SignedData. `content` is the detached content, or null to use eContent.
+  async function inspectCms(cms, content) {
+    const ci = kids(P(cms)); if (oidOf(ci[0]) !== OID.signedData) throw new Error('Not a CMS SignedData signature');
+    const sd = kids(kids(ci[1])[0]);
+    const encap = kids(sd[2]); const eContentType = oidOf(encap[0]); let eContent = null;
+    if (encap[1]) { const o = kids(encap[1])[0]; eContent = o.tag === 0x24 ? concat(kids(o).map(val)) : new Uint8Array(val(o)); }
+    const certNode = sd.find((n) => n.tag === 0xa0);
+    const certs = certNode ? await Promise.all(kids(certNode).filter((n) => n.tag === 0x30).map((n) => parseCert(new Uint8Array(raw(n))))) : [];
+    const si = kids(kids(sd[sd.length - 1])[0]);
+    const sid = si[1]; let cert;
+    if (sid.tag === 0x30) { const [iss, ser] = kids(sid); cert = certs.find((c) => eq(c.issuerRaw, raw(iss)) && eq(c.serialRaw, raw(ser))); }
+    else if (sid.tag === 0x80) cert = certs.find((c) => c.ski && eq(c.ski, val(sid)));
+    if (!cert) throw new Error('Signer certificate is not embedded in the signature');
+    const hash = HASH[oidOf(kids(si[2])[0])]; if (!hash) throw new Error('Unsupported digest algorithm');
+    const data = content || eContent || new Uint8Array(0);
+    const dg = await digest(hash, data);
+    const hasAttrs = si[3].tag === 0xa0; const sigAlgNode = si[hasAttrs ? 4 : 3]; const sigVal = new Uint8Array(val(si[hasAttrs ? 5 : 4]));
+    const info = sigAlgInfo(sigAlgNode, hash);
+    if (info.type === 'unknown') throw new Error('Unsupported signature algorithm ' + info.oid);
+    const out = { cert, certs, hash, sigVal, eContentType, eContent, info, signingTime: null, tst: null };
+    let signed = data;
+    if (hasAttrs) {
+      let md = null;
+      for (const a of kids(si[3])) { const [t, v] = kids(a); const o = oidOf(t); const x = kids(v)[0]; if (o === OID.messageDigest) md = val(x); if (o === OID.signingTime) out.signingTime = timeOf(x); }
+      out.integrity = !!md && eq(md, dg);
+      signed = concat([[0x31], raw(si[3]).subarray(1)]);
+    }
+    out.signatureValid = await verifySig(cert, sigVal, signed, info).catch(() => false);
+    if (!hasAttrs) out.integrity = out.signatureValid;
+    const ua = si.find((n) => n.tag === 0xa1);
+    if (ua) for (const a of kids(ua)) { const [t, v] = kids(a); if (oidOf(t) === OID.tsToken) out.tst = new Uint8Array(raw(kids(v)[0])); }
+    return out;
+  }
+  function parseTst(der) {
+    const k = kids(P(der)); const mi = kids(k[2]);
+    const rest = k.slice(5); const nonce = rest.find((n) => n.tag === 0x02);
+    return { imprintHash: HASH[oidOf(kids(mi[0])[0])], imprint: val(mi[1]), serial: hex(val(k[3])), time: timeOf(k[4]), nonce: nonce ? val(nonce) : null };
+  }
+  const stripZ = (b) => { let i = 0; while (i < b.length - 1 && b[i] === 0) i++; return b.subarray(i); };
+  // Checks a timestamp token against the signature value it covers.
+  async function checkTimestamp(token, sigVal) {
+    const t = await inspectCms(token, null);
+    if (t.eContentType !== OID.tstInfo) throw new Error('Not a timestamp token');
+    const tst = parseTst(t.eContent);
+    const imprintOk = !!tst.imprintHash && eq(tst.imprint, await digest(tst.imprintHash, sigVal));
+    return { time: tst.time, tsa: label(t.cert.subject), cert: t.cert, certs: t.certs, valid: t.integrity && t.signatureValid && imprintOk, imprintOk, nonce: tst.nonce };
+  }
+  // RFC 3161 request over the signature value; transport(reqDer) returns the response bytes.
+  async function requestTimestamp(sigVal, transport) {
+    const nonce = rand(8); nonce[0] = (nonce[0] & 0x7f) | 1;
+    const req = D.seq(D.int(1), D.seq(D.alg(OID.sha256), D.octet(await digest('SHA-256', sigVal))), D.int(nonce), D.bool(true));
+    const resp = u8(await transport(req));
+    let r; try { r = kids(P(resp)); } catch (e) { throw new Error('The timestamp server sent an unreadable reply'); }
+    const status = intOf(kids(r[0])[0]);
+    if (status > 1 || !r[1]) throw new Error('The timestamp server refused the request (status ' + status + ')');
+    const token = new Uint8Array(raw(r[1]));
+    const chk = await checkTimestamp(token, sigVal);
+    if (!chk.valid) throw new Error('The timestamp token failed its own checks');
+    if (chk.nonce && !eq(stripZ(chk.nonce), stripZ(nonce))) throw new Error('The timestamp reply does not match the request (nonce)');
+    return token;
+  }
+
+  // Builds a path from cert to a trusted anchor using the embedded certificates; checks each link's signature and validity at `at`.
+  async function validateChain(leaf, pool, anchors, at) {
+    const isAnchor = (c) => anchors.some((a) => a.sha256 === c.sha256);
+    const chain = [leaf]; const problems = []; let cur = leaf;
+    const inTime = (c) => !at || (c.notBefore <= at && at <= c.notAfter);
+    for (let d = 0; d < 10; d++) {
+      if (!inTime(cur)) problems.push(`${label(cur.subject)}: certificate was not valid at signing time`);
+      if (isAnchor(cur)) return { trusted: problems.length === 0, chain, anchor: cur, problems };
+      if (cur.selfSigned) { problems.push(`Root "${label(cur.subject)}" is not in your trusted certificates`); break; }
+      let next = null;
+      for (const c of [...anchors, ...pool]) {
+        if (c.sha256 === cur.sha256 || !eq(c.subjectRaw, cur.issuerRaw)) continue;
+        if (await verifySig(c, cur.sigValue, cur.tbs, cur.sigAlg).catch(() => false)) { next = c; break; }
+      }
+      if (!next) { problems.push(`Issuer "${label(cur.issuer)}" was not found among embedded or trusted certificates`); break; }
+      if (!next.ca && !isAnchor(next)) problems.push(`${label(next.subject)} is not a CA certificate`);
+      chain.push(next); cur = next;
+    }
+    return { trusted: false, chain, anchor: null, problems };
+  }
+
+  /* opts: { anchors: [parsed certs] } */
+  async function verifyPdf(bytes, opts = {}) {
+    bytes = u8(bytes); const s = latin1(bytes); const results = []; const anchors = opts.anchors || [];
     const re = /\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/g; let m;
     while ((m = re.exec(s))) {
       const br = m.slice(1, 5).map(Number);
@@ -797,47 +1082,50 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
       const sub = dict.match(/\/SubFilter\s*\/([^\s/>\]]+)/); r.subFilter = sub ? sub[1] : '?';
       r.claimedTime = parsePdfDate(dictField(dict, 'M'));
       try {
-        if (br[0] !== 0 || br[1] + 0 > bytes.length || br[2] + br[3] > bytes.length) throw new Error('ByteRange points outside the file');
+        if (br[0] !== 0 || br[1] > bytes.length || br[2] + br[3] > bytes.length) throw new Error('ByteRange points outside the file');
         const cont = s.slice(br[1], br[2]);
         if (cont[0] !== '<' || cont[cont.length - 1] !== '>') throw new Error('Signature value is not where the ByteRange says');
         const cms = unhex(cont.slice(1, -1));
         r.coversWholeFile = br[2] + br[3] === bytes.length;
         r.appendedBytes = bytes.length - (br[2] + br[3]);
-        if (r.subFilter === 'ETSI.RFC3161') { r.timestampOnly = true; }
-        const ci = kids(P(cms)); if (oidOf(ci[0]) !== OID.signedData) throw new Error('Not a CMS SignedData signature');
-        const sd = kids(kids(ci[1])[0]);
-        const certNode = sd.find((n) => n.tag === 0xa0);
-        const certs = certNode ? await Promise.all(kids(certNode).filter((n) => n.tag === 0x30).map((n) => parseCert(new Uint8Array(raw(n))))) : [];
-        const si = kids(kids(sd[sd.length - 1])[0]);
-        const sid = si[1]; let cert;
-        if (sid.tag === 0x30) { const [iss, ser] = kids(sid); cert = certs.find((c) => eq(c.issuerRaw, raw(iss)) && eq(c.serialRaw, raw(ser))); }
-        else cert = certs[0];
-        if (!cert) throw new Error('Signer certificate is not embedded in the signature');
-        const hash = HASH[oidOf(kids(si[2])[0])]; if (!hash) throw new Error('Unsupported digest algorithm');
         const content = concat([bytes.subarray(br[0], br[0] + br[1]), bytes.subarray(br[2], br[2] + br[3])]);
-        const dg = await digest(hash, content);
-        const hasAttrs = si[3].tag === 0xa0; const sigAlgOid = oidOf(kids(si[hasAttrs ? 4 : 3])[0]);
-        if (sigAlgOid === '1.2.840.113549.1.1.10') throw new Error('RSA-PSS signatures are not supported by this verifier');
-        const sigVal = val(si[hasAttrs ? 5 : 4]);
-        let signedData = content;
-        if (hasAttrs) {
-          const attrs = kids(si[3]); let md = null;
-          for (const a of attrs) { const [t, v] = kids(a); const o = oidOf(t); const x = kids(v)[0]; if (o === OID.messageDigest) md = val(x); if (o === OID.signingTime) r.signingTime = timeOf(x); }
-          r.integrity = !!md && eq(md, dg);
-          signedData = concat([[0x31], raw(si[3]).subarray(1)]);
-        } else r.integrity = null;
-        r.signatureValid = await verifyRaw(null, cert, sigVal, signedData, hash);
-        if (r.integrity === null) r.integrity = r.signatureValid;
-        r.cert = cert; r.signer = label(cert.subject); r.hash = hash;
-        const t = r.signingTime || r.claimedTime || new Date();
-        r.certValidAtSigning = cert.notBefore <= t && t <= cert.notAfter;
+        if (r.subFilter === 'ETSI.RFC3161') {
+          // Document timestamp: the token itself covers the byte ranges.
+          const t = await inspectCms(cms, null); const tst = parseTst(t.eContent);
+          r.docTimestamp = true; r.cert = t.cert; r.signer = label(t.cert.subject); r.hash = tst.imprintHash;
+          r.integrity = eq(tst.imprint, await digest(tst.imprintHash, content)); r.signatureValid = t.signatureValid && t.integrity;
+          r.signingTime = tst.time; r.timestamp = { time: tst.time, tsa: r.signer, valid: r.integrity && r.signatureValid };
+          r.chain = await validateChain(t.cert, t.certs, anchors, tst.time);
+        } else {
+          const c = await inspectCms(cms, content);
+          Object.assign(r, { cert: c.cert, signer: label(c.cert.subject), hash: c.hash, integrity: c.integrity, signatureValid: c.signatureValid, signingTime: c.signingTime, algo: c.info });
+          if (c.tst) {
+            try { const ts = await checkTimestamp(c.tst, c.sigVal); ts.chain = await validateChain(ts.cert, ts.certs, anchors, ts.time); r.timestamp = ts; }
+            catch (e) { r.timestamp = { valid: false, error: e.message }; }
+          }
+          const at = r.timestamp && r.timestamp.valid ? r.timestamp.time : (r.signingTime || r.claimedTime || new Date());
+          r.certValidAtSigning = c.cert.notBefore <= at && at <= c.cert.notAfter;
+          r.chain = await validateChain(c.cert, c.certs, anchors, at);
+        }
       } catch (e) { r.error = e.message; }
       results.push(r);
     }
     return { count: results.length, signatures: results, sha256: hex(await digest('SHA-256', bytes)) };
   }
 
-  const api = { createIdentity, readP12, writeP12, pemCert, signPdf, verifyPdf, parseCert, label, hex, localStamp, _DER: D, _P: P };
+  // Reads certificates from PEM text or DER bytes.
+  async function readCerts(bytes) {
+    bytes = u8(bytes); const txt = latin1(bytes.subarray(0, Math.min(bytes.length, 64)));
+    if (txt.includes('-----BEGIN')) {
+      const all = latin1(bytes).match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
+      const out = [];
+      for (const b of all) { try { out.push(await parseCert(Uint8Array.from(atob(b.replace(/-----[^-]+-----|\s/g, '')), (ch) => ch.charCodeAt(0)))); } catch (e) { /* skip unreadable */ } }
+      return out;
+    }
+    return [await parseCert(bytes)];
+  }
+
+  const api = { createIdentity, readP12, writeP12, pemCert, signPdf, verifyPdf, parseCert, readCerts, validateChain, decryptPdf, isEncrypted, label, hex, localStamp, _DER: D, _P: P };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SignCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);
 </script>
@@ -890,6 +1178,7 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
     if (!window.claude || !window.claude.use) return;
     try { desktop = await window.claude.use('desktop'); } catch (e) { desktop = null; }
     try { dl = await window.claude.use('downloads'); } catch (e) { dl = null; }
+    if (desktop?.childProcess) { $('tsHint').textContent = ''; if (store.get('ts') !== false) $('tsOn').checked = true; }
     if (desktop?.fs) {
       $('saveRow').hidden = false;
       const sd = store.get('saveDir'); if (sd) $('saveDir').value = sd;
@@ -1079,8 +1368,22 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
   async function pickPdf(f) {
     if (!f) return;
     if (!/\.pdf$/i.test(f.name) && f.type !== 'application/pdf') return toast('That is not a PDF file.', true);
-    try { $('resultCard').hidden = true; await loadPdf(await readFile(f), f.name); } catch (e) { console.error(e); toast(e.name === 'PasswordException' ? 'This PDF is password-protected. Remove the password first, then sign.' : 'Could not open that PDF: ' + e.message, true); }
+    try { $('resultCard').hidden = true; await openBytes(await readFile(f), f.name); } catch (e) { console.error(e); toast('Could not open that PDF: ' + e.message, true); }
   }
+  // Encrypted PDFs are decrypted to an unprotected working copy before signing.
+  let pendingEnc = null;
+  async function openBytes(bytes, name) {
+    if (!C.isEncrypted(bytes)) return loadPdf(bytes, name);
+    try { const plain = await C.decryptPdf(bytes, ''); await loadPdf(plain, name); toast('This PDF had restrictions. SignDesk opened an unrestricted copy to sign; your original is unchanged.'); }
+    catch (e) { if (e.code !== 'PASSWORD') throw e; pendingEnc = { bytes, name }; showPw(true); }
+  }
+  function showPw(on, msg) { $('pwBox').hidden = !on; $('drop').hidden = on || !!S.pdf; if (msg) $('pwMsg').textContent = msg; if (on) { $('pdfPass').value = ''; $('pdfPass').focus(); } }
+  $('pwGo').onclick = () => busy($('pwGo'), 'Unlocking…', async () => {
+    try { const plain = await C.decryptPdf(pendingEnc.bytes, $('pdfPass').value); showPw(false); await loadPdf(plain, pendingEnc.name); pendingEnc = null; toast('Unlocked. The signed file will be an unprotected copy.'); }
+    catch (e) { if (e.code === 'PASSWORD') { $('pwMsg').textContent = e.message; $('pdfPass').select(); } else throw e; }
+  });
+  $('pdfPass').onkeydown = (e) => { if (e.key === 'Enter') $('pwGo').click(); };
+  $('pwCancel').onclick = () => { pendingEnc = null; showPw(false); $('pdfFile').value = ''; };
   $('pdfFile').onchange = (e) => pickPdf(e.target.files[0]);
   for (const [zone, cb] of [[$('drop'), pickPdf], [$('vdrop'), verifyFile]]) {
     zone.ondragover = (e) => { e.preventDefault(); zone.classList.add('over'); };
@@ -1147,10 +1450,29 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
     const rect = { x: px - w / 2, y: py - h / 2, w, h };
     S.place = { page: S.page, rect };
     const c = cssRect(rect); c.left = Math.min(Math.max(0, c.left), S.vp.width - c.w); c.top = Math.min(Math.max(0, c.top), S.vp.height - c.h); S.place.rect = pdfRect(c);
-    if (S.rot) toast('This page is rotated. The stamp will be placed here but may print rotated in other viewers.');
     drawStamp(); refresh();
   };
   for (const id of ['showText', 'reason', 'loc']) $(id).addEventListener('change', drawStamp);
+
+  // ---------- timestamps ----------
+  function tsaTransport(url) {
+    return async (req) => {
+      if (desktop?.childProcess && await canWriteDisk()) {
+        const tmp = await desktop.os.tmpdir(); const q = `${tmp}/signdesk-${Date.now()}.tsq`; const r = q.replace(/\.tsq$/, '.tsr');
+        await desktop.fs.writeFile(q, req);
+        const res = await desktop.childProcess.exec(`/usr/bin/curl -sS -f -m 25 -H 'Content-Type: application/timestamp-query' --data-binary @'${q}' -o '${r}' '${url}'`);
+        if (res.code !== 0) throw new Error('The timestamp server did not answer (' + (res.stderr || 'code ' + res.code).trim() + '). Check your internet connection or pick another server.');
+        const b = await desktop.fs.readFile(r); desktop.fs.rm(q).catch(() => {}); desktop.fs.rm(r).catch(() => {}); return b;
+      }
+      let resp;
+      try { resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/timestamp-query' }, body: req }); }
+      catch (e) { throw new Error('This window cannot reach timestamp servers. Use the installed Mac app, or untick "Add a trusted timestamp".'); }
+      if (!resp.ok) throw new Error('Timestamp server error ' + resp.status);
+      return new Uint8Array(await resp.arrayBuffer());
+    };
+  }
+  $('tsOn').onchange = () => store.set('ts', $('tsOn').checked);
+  $('tsaUrl').onchange = () => store.set('tsa', $('tsaUrl').value);
 
   // ---------- sign ----------
   async function sign(visible) {
@@ -1160,13 +1482,14 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
     const res = await C.signPdf(S.pdf, {
       identity: S.id, page: visible ? S.place.page : 0, rect: visible ? S.place.rect : null, png: visible ? S.sigPng : null,
       showText: $('showText').checked, reason: $('reason').value, location: $('loc').value.trim(), contact: $('contact').value.trim(), when,
+      timestamp: $('tsOn').checked ? tsaTransport($('tsaUrl').value) : null,
     });
     const name = S.pdfName.replace(/(-signed)?\.pdf$/i, '') + '-signed.pdf';
     const c = S.id.cert;
     S.last = { ...res, name, when, signer: C.label(c.subject), path: null };
     try { S.last.path = await saveFile(res.pdf, name); } catch (e) { toast(e.message + ' Use "Save again" to retry.', true); }
     $('showBtn').hidden = !S.last.path;
-    const rows = [['File', name], ['Signed by', C.label(c.subject) + (c.subject.O ? ', ' + c.subject.O : '')], ['Time', fmtTime(when)], ['Field', res.field], ['Original SHA-256', res.originalSha256], ['Signed SHA-256', res.signedSha256]];
+    const rows = [['File', name], ['Signed by', C.label(c.subject) + (c.subject.O ? ', ' + c.subject.O : '')], ['Time', fmtTime(when) + ($('tsOn').checked ? ' (timestamped)' : '')], ['Field', res.field], ['Original SHA-256', res.originalSha256], ['Signed SHA-256', res.signedSha256]];
     $('resultKv').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd${/SHA/.test(k) ? ' class="fp"' : ''}>${esc(v)}</dd>`).join('');
     $('resultCard').hidden = false;
     await loadPdf(res.pdf, name, true);
@@ -1185,40 +1508,80 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
   };
   $('goVerify').onclick = () => { showTab('verify'); if (S.last) runVerify(S.last.pdf, S.last.name); };
 
+  // ---------- trust store ----------
+  let sysRoots = null;
+  const b64 = (u) => { let x = ''; for (let i = 0; i < u.length; i += 0x8000) x += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(x); };
+  async function userAnchors() { return (await Promise.all((store.get('trust') || []).map((t) => C.parseCert(b64u8(t.der)).catch(() => null)))).filter(Boolean); }
+  async function systemRoots() {
+    if (sysRoots) return sysRoots;
+    if (!desktop?.childProcess || !(await canWriteDisk())) return [];
+    try {
+      const f = (await desktop.os.tmpdir()) + '/signdesk-roots.pem';
+      await desktop.childProcess.exec(`/usr/bin/security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain > '${f}'`);
+      sysRoots = await C.readCerts(new TextEncoder().encode(await desktop.fs.readFile(f, 'utf8')));
+    } catch (e) { sysRoots = []; }
+    return sysRoots;
+  }
+  async function addTrust(certs) {
+    const t = store.get('trust') || [];
+    for (const c of certs) if (!t.some((x) => x.fp === c.sha256)) t.push({ fp: c.sha256, cn: C.label(c.subject), der: b64(c.der) });
+    store.set('trust', t); await renderTrust();
+  }
+  async function renderTrust() {
+    const t = store.get('trust') || [];
+    $('trustSummary').textContent = `${t.length} added by you` + (sysRoots ? ` · ${sysRoots.length} macOS system roots` : desktop?.childProcess ? ' · macOS system roots load when you verify' : ' · install the Mac app to also use the macOS system roots');
+    $('trustList').innerHTML = t.map((x) => `<div class="row" style="padding:6px 0;border-top:1px solid var(--line)"><div><b>${esc(x.cn)}</b><div class="fp">${esc(x.fp)}</div></div><button class="link" style="flex:none" data-rm="${esc(x.fp)}">Remove</button></div>`).join('');
+  }
+  $('trustList').onclick = (e) => { const b = e.target.closest('[data-rm]'); if (!b) return; store.set('trust', (store.get('trust') || []).filter((x) => x.fp !== b.dataset.rm)); renderTrust(); if (lastV) runVerify(...lastV); };
+  $('trustFile').onchange = async (e) => {
+    try { const all = []; for (const f of e.target.files) all.push(...(await C.readCerts(await readFile(f)))); if (!all.length) throw new Error('No certificate found in that file.'); await addTrust(all); toast(`Added ${all.length} certificate${all.length > 1 ? 's' : ''} to your trusted list.`); if (lastV) runVerify(...lastV); }
+    catch (err) { toast(err.message, true); } e.target.value = '';
+  };
+
   // ---------- verify ----------
   $('vFile').onchange = (e) => verifyFile(e.target.files[0]);
-  async function verifyFile(f) { if (!f) return; try { runVerify(await readFile(f), f.name); } catch (e) { toast(e.message, true); } }
+  async function verifyFile(f) { if (!f) return; try { await runVerify(await readFile(f), f.name); } catch (e) { toast(e.message, true); } }
+  let lastV = null, vCerts = {};
   async function runVerify(bytes, name) {
+    lastV = [bytes, name];
     $('vOut').innerHTML = '<p class="muted">Checking…</p>';
-    const v = await C.verifyPdf(bytes); const known = store.get('known') || [];
+    const anchors = [...(await userAnchors()), ...(await systemRoots())]; renderTrust();
+    const v = await C.verifyPdf(bytes, { anchors }); vCerts = {};
     if (!v.count) { $('vOut').innerHTML = `<div class="sig bad"><h3>${esc(name)}</h3><div class="st">No digital signatures found in this file.</div><p class="muted">A picture of a signature without a certificate is not a digital signature.</p></div>`; return; }
-    const maxEnd = Math.max(...v.signatures.map((s) => s.byteRange[2] + s.byteRange[3]));
+    const last = v.signatures[v.signatures.length - 1];
     const html = v.signatures.map((s, i) => {
-      let cls = 'ok', st;
+      let cls = 'ok', st; const notes = [];
+      const trusted = s.chain && s.chain.trusted;
       if (s.error) { cls = 'bad'; st = 'Could not check this signature: ' + s.error; }
       else if (!s.signatureValid || !s.integrity) { cls = 'bad'; st = 'Invalid: the signed content was changed, or the signature is damaged.'; }
-      else if (s.coversWholeFile) st = 'Valid. The document has not changed since this signature.';
-      else if (i < v.signatures.length - 1 && maxEnd === bytes.length && v.signatures[v.signatures.length - 1].coversWholeFile) st = 'Valid. Later signatures were added after this one.';
-      else { cls = 'warn'; st = `Valid for the version that was signed, but ${s.appendedBytes} bytes were added afterwards. Open it in Acrobat to see what changed.`; }
-      const c = s.cert; const isKnown = c && known.some((k) => k.fp === c.sha256);
-      const badges = c ? [
-        c.selfSigned ? '<span class="badge warn">Self-signed certificate</span>' : `<span class="badge">Issued by ${esc(C.label(c.issuer))}</span>`,
-        isKnown ? '<span class="badge ok">Known signer</span>' : '',
-        s.certValidAtSigning === false ? '<span class="badge warn">Certificate not valid at signing time</span>' : '',
-      ].join('') : '';
-      const rows = c ? [['Signer', C.label(c.subject)], ['Organisation', c.subject.O], ['Email', c.subject.E], ['Signed at', fmtTime(s.signingTime || s.claimedTime)], ['Reason', s.reason], ['Location', s.location],
-        ['Certificate', `${fmtDate(c.notBefore)} to ${fmtDate(c.notAfter)}`], ['Algorithm', `${s.hash} with ${c.keyType === 'RSA' ? 'RSA' : 'ECDSA'}`], ['Format', s.subFilter]] : [['Signer name', s.name]];
-      return `<div class="sig ${cls}"><h3>Signature ${i + 1}${c ? ' — ' + esc(C.label(c.subject)) : ''}</h3><div class="st">${esc(st)}</div>
+      else {
+        st = trusted ? 'Valid and trusted.' : 'Valid signature, but the signer is not confirmed.';
+        if (!trusted) { cls = 'warn'; notes.push(...(s.chain ? s.chain.problems : [])); }
+        if (s.coversWholeFile) notes.unshift('The document has not changed since this signature.');
+        else if (s !== last && last.coversWholeFile && !last.error) notes.unshift('Later signatures were added after this one.');
+        else { cls = 'warn'; notes.unshift(`${s.appendedBytes} bytes were added after signing. Open it in Acrobat to see what changed.`); }
+      }
+      const c = s.cert; if (c) vCerts[c.sha256] = c;
+      const ts = s.timestamp;
+      const tsLine = s.docTimestamp ? null : !ts ? 'None: the signing time comes from the signer\'s own computer clock.' : !ts.valid ? 'Present but invalid' + (ts.error ? ': ' + ts.error : '') : `${fmtTime(ts.time)} from ${ts.tsa}` + (ts.chain && ts.chain.trusted ? ' (trusted)' : ' (timestamp authority not in your trusted list)');
+      const top = s.chain && s.chain.chain[s.chain.chain.length - 1];
+      if (top) vCerts[top.sha256] = top;
+      const rows = c ? [['Signer', C.label(c.subject)], ['Organisation', c.subject.O], ['Email', c.subject.E], ['Signed at', fmtTime(ts && ts.valid ? ts.time : s.signingTime || s.claimedTime)], ['Timestamp', tsLine], ['Reason', s.reason], ['Location', s.location],
+        ['Chain', s.chain ? s.chain.chain.map((x) => C.label(x.subject)).join(' → ') : ''], ['Certificate', `${fmtDate(c.notBefore)} to ${fmtDate(c.notAfter)}`],
+        ['Algorithm', `${s.hash} with ${s.algo ? { pkcs1: 'RSA', pss: 'RSA-PSS', ecdsa: 'ECDSA' }[s.algo.type] : c.keyType}`], ['Format', s.subFilter]] : [['Signer name', s.name]];
+      const yours = (store.get('trust') || []).map((x) => x.fp);
+      const btns = c && !s.error ? [
+        !trusted && !yours.includes(c.sha256) ? `<button class="link" data-trust="${esc(c.sha256)}">Trust this signer's certificate</button>` : '',
+        !trusted && top && top !== c && top.selfSigned ? `<button class="link" data-trust="${esc(top.sha256)}">Trust root "${esc(C.label(top.subject))}"</button>` : '',
+      ].join(' ') : '';
+      return `<div class="sig ${cls}"><h3>${esc(s.docTimestamp ? 'Document timestamp' : 'Signature ' + (i + 1))}${c ? ' — ' + esc(C.label(c.subject)) : ''}</h3><div class="st">${esc(st)}</div>
+        ${notes.length ? `<ul style="margin:0 0 10px;padding-left:18px">${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
         <dl class="kv">${rows.filter((r) => r[1]).map(([k, val]) => `<dt>${esc(k)}</dt><dd>${esc(val)}</dd>`).join('')}${c ? `<dt>Fingerprint</dt><dd class="fp">${esc(c.sha256)}</dd>` : ''}</dl>
-        <div>${badges}</div>${c ? `<button class="link" data-fp="${esc(c.sha256)}" data-cn="${esc(C.label(c.subject))}">${isKnown ? 'Remove from known signers' : 'Mark this certificate as a known signer'}</button>` : ''}</div>`;
+        <div>${c && c.selfSigned ? '<span class="badge warn">Self-signed certificate</span>' : ''}${s.certValidAtSigning === false ? '<span class="badge warn">Certificate not valid at signing time</span>' : ''}</div>${btns}</div>`;
     }).join('');
     $('vOut').innerHTML = `<p class="muted">${esc(name)} · ${v.count} signature${v.count > 1 ? 's' : ''} · file SHA-256 <span class="fp">${esc(v.sha256)}</span></p>` + html;
-    $('vOut').onclick = (e) => {
-      const b = e.target.closest('button[data-fp]'); if (!b) return; let k = store.get('known') || [];
-      k = k.some((x) => x.fp === b.dataset.fp) ? k.filter((x) => x.fp !== b.dataset.fp) : k.concat({ fp: b.dataset.fp, cn: b.dataset.cn });
-      store.set('known', k); runVerify(bytes, name);
-    };
   }
+  $('vOut').onclick = async (e) => { const b = e.target.closest('[data-trust]'); if (!b) return; const c = vCerts[b.dataset.trust]; if (!c) return; await addTrust([c]); toast(`"${C.label(c.subject)}" added to your trusted certificates.`); if (lastV) runVerify(...lastV); };
 
   // ---------- state ----------
   function refresh() {
@@ -1235,7 +1598,9 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
   const saved = store.get('sig');
   if (saved) { $('remember').checked = true; const im = new Image(); im.onload = () => { const cv = document.createElement('canvas'); cv.width = im.width; cv.height = im.height; cv.getContext('2d').drawImage(im, 0, 0); setSignature(cv); }; im.src = saved; }
   for (const k of ['loc', 'contact']) { const v = store.get(k); if (v) $(k).value = v; $(k).addEventListener('change', () => store.set(k, $(k).value)); }
-  fontButtons(); sizePad(); refresh(); setupHost();
+  if (store.get('ts')) $('tsOn').checked = true; const tsa = store.get('tsa'); if (tsa) $('tsaUrl').value = tsa;
+  $('tsHint').textContent = '(needs the Mac app or internet access)';
+  fontButtons(); sizePad(); refresh(); renderTrust(); setupHost().then(renderTrust);
   if (!window.isSecureContext && location.protocol !== 'file:') toast('Open this page over https or as a local file: browser cryptography needs a secure context.', true);
 }
 </script>
