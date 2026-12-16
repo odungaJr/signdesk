@@ -148,10 +148,12 @@
     S.sigUrl = cv.toDataURL('image/png');
     S.sigPng = new Uint8Array(await (await new Promise((r) => cv.toBlob(r, 'image/png'))).arrayBuffer());
     $('sigPrev').innerHTML = ''; const im = new Image(); im.src = S.sigUrl; im.alt = 'Signature preview'; $('sigPrev').appendChild(im);
-    if ($('remember').checked) store.set('sig', S.sigUrl);
+    if ($('remember').checked) { store.set('sig', S.sigUrl); showForget(); }
     refresh();
   }
-  $('remember').onchange = () => store.set('sig', $('remember').checked ? S.sigUrl : null);
+  const showForget = () => { $('sigForget').hidden = !store.get('sig'); };
+  $('remember').onchange = () => { store.set('sig', $('remember').checked ? S.sigUrl : null); showForget(); };
+  $('sigForget').onclick = () => { store.set('sig', null); $('remember').checked = false; showForget(); toast('The saved signature image was removed from this computer.'); };
   $('sigModes').onclick = (e) => {
     const m = e.target.dataset.m; if (!m) return;
     for (const b of $('sigModes').children) b.setAttribute('aria-pressed', b.dataset.m === m);
@@ -321,14 +323,25 @@
   };
   for (const id of ['showText', 'reason', 'loc']) $(id).addEventListener('change', drawStamp);
 
+  // ---------- running programs (desktop app) ----------
+  // Runs a program with an argument list and no shell, so nothing in the arguments is ever parsed as a command.
+  function runFile(cmd, args) {
+    return new Promise((resolve, reject) => {
+      const p = desktop.childProcess.spawn(cmd, args); let stdout = '', stderr = '';
+      p.stdout.on('data', (d) => { stdout += d; }); p.stderr.on('data', (d) => { stderr += d; });
+      p.on('error', reject); p.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+  }
+
   // ---------- timestamps ----------
   function tsaTransport(url) {
+    if (!C.isAllowedTsa(url)) throw new Error('That timestamp server is not on SignDesk\'s list.');
     return async (req) => {
       if (desktop?.childProcess && await canWriteDisk()) {
         const tmp = await desktop.os.tmpdir(); const q = `${tmp}/signdesk-${Date.now()}.tsq`; const r = q.replace(/\.tsq$/, '.tsr');
         await desktop.fs.writeFile(q, req);
-        const res = await desktop.childProcess.exec(`/usr/bin/curl -sS -f -m 25 -H 'Content-Type: application/timestamp-query' --data-binary @'${q}' -o '${r}' '${url}'`);
-        if (res.code !== 0) throw new Error('The timestamp server did not answer (' + (res.stderr || 'code ' + res.code).trim() + '). Check your internet connection or pick another server.');
+        const res = await runFile('/usr/bin/curl', C.curlArgs(url, q, r));
+        if (res.code !== 0) { desktop.fs.rm(q).catch(() => {}); throw new Error('The timestamp server did not answer (' + (res.stderr || 'code ' + res.code).trim() + '). Check your internet connection or pick another server.'); }
         const b = await desktop.fs.readFile(r); desktop.fs.rm(q).catch(() => {}); desktop.fs.rm(r).catch(() => {}); return b;
       }
       let resp;
@@ -339,7 +352,7 @@
     };
   }
   $('tsOn').onchange = () => store.set('ts', $('tsOn').checked);
-  $('tsaUrl').onchange = () => store.set('tsa', $('tsaUrl').value);
+  $('tsaUrl').onchange = () => store.set('tsa', C.isAllowedTsa($('tsaUrl').value) ? $('tsaUrl').value : null);
 
   // ---------- sign ----------
   async function sign(visible) {
@@ -383,9 +396,8 @@
     if (sysRoots) return sysRoots;
     if (!desktop?.childProcess || !(await canWriteDisk())) return [];
     try {
-      const f = (await desktop.os.tmpdir()) + '/signdesk-roots.pem';
-      await desktop.childProcess.exec(`/usr/bin/security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain > '${f}'`);
-      sysRoots = await C.readCerts(new TextEncoder().encode(await desktop.fs.readFile(f, 'utf8')));
+      const res = await runFile('/usr/bin/security', ['find-certificate', '-a', '-p', '/System/Library/Keychains/SystemRootCertificates.keychain']);
+      sysRoots = res.code === 0 ? await C.readCerts(new TextEncoder().encode(res.stdout)) : [];
     } catch (e) { sysRoots = []; }
     return sysRoots;
   }
@@ -400,8 +412,29 @@
     $('trustList').innerHTML = t.map((x) => `<div class="row" style="padding:6px 0;border-top:1px solid var(--line)"><div><b>${esc(x.cn)}</b><div class="fp">${esc(x.fp)}</div></div><button class="link" style="flex:none" data-rm="${esc(x.fp)}">Remove</button></div>`).join('');
   }
   $('trustList').onclick = (e) => { const b = e.target.closest('[data-rm]'); if (!b) return; store.set('trust', (store.get('trust') || []).filter((x) => x.fp !== b.dataset.rm)); renderTrust(); if (lastV) runVerify(...lastV); };
+  // Nothing joins the trusted list without a look at what it is and a second click.
+  let pendingTrust = null;
+  function askTrust(certs) {
+    pendingTrust = certs;
+    const now = new Date();
+    $('trustConfirmTitle').textContent = certs.length > 1 ? `Trust these ${certs.length} certificates?` : 'Trust this certificate?';
+    $('trustConfirmBody').innerHTML = certs.map((c) => {
+      const kind = c.ca ? (c.selfSigned ? 'Root certificate authority: everything it issues will be trusted' : 'Intermediate certificate authority: everything it issues will be trusted') : 'Signer certificate';
+      const exp = c.notAfter < now ? ' <span class="badge warn">Expired</span>' : c.notBefore > now ? ' <span class="badge warn">Not valid yet</span>' : '';
+      return `<dl class="kv"><dt>Name</dt><dd>${esc(C.label(c.subject))}${c.subject.O ? ', ' + esc(c.subject.O) : ''}</dd><dt>Issued by</dt><dd>${esc(C.label(c.issuer))}${c.selfSigned ? ' (self-signed)' : ''}</dd>` +
+        `<dt>Type</dt><dd>${esc(kind)}</dd><dt>Valid</dt><dd>${esc(fmtDate(c.notBefore))} to ${esc(fmtDate(c.notAfter))}${exp}</dd><dt>SHA-256</dt><dd class="fp">${esc(c.sha256)}</dd></dl>`;
+    }).join('');
+    $('trustConfirm').hidden = false; $('trustConfirm').scrollIntoView({ block: 'nearest' }); $('trustNo').focus();
+  }
+  function closeTrust() { pendingTrust = null; $('trustConfirm').hidden = true; }
+  $('trustNo').onclick = closeTrust;
+  $('trustYes').onclick = async () => {
+    const certs = pendingTrust; closeTrust(); if (!certs) return;
+    await addTrust(certs); toast(certs.length > 1 ? `Added ${certs.length} certificates to your trusted list.` : `"${C.label(certs[0].subject)}" added to your trusted certificates.`);
+    if (lastV) runVerify(...lastV);
+  };
   $('trustFile').onchange = async (e) => {
-    try { const all = []; for (const f of e.target.files) all.push(...(await C.readCerts(await readFile(f)))); if (!all.length) throw new Error('No certificate found in that file.'); await addTrust(all); toast(`Added ${all.length} certificate${all.length > 1 ? 's' : ''} to your trusted list.`); if (lastV) runVerify(...lastV); }
+    try { const all = []; for (const f of e.target.files) all.push(...(await C.readCerts(await readFile(f)))); if (!all.length) throw new Error('No certificate found in that file.'); askTrust(all); }
     catch (err) { toast(err.message, true); } e.target.value = '';
   };
 
@@ -415,7 +448,25 @@
     const anchors = [...(await userAnchors()), ...(await systemRoots())]; renderTrust();
     const v = await C.verifyPdf(bytes, { anchors }); vCerts = {};
     if (!v.count) { $('vOut').innerHTML = `<div class="sig bad"><h3>${esc(name)}</h3><div class="st">No digital signatures found in this file.</div><p class="muted">A picture of a signature without a certificate is not a digital signature.</p></div>`; return; }
-    const last = v.signatures[v.signatures.length - 1];
+    const changeText = (lc) => {
+      const parts = [];
+      if (lc.pagesChanged.length) parts.push(`content of page${lc.pagesChanged.length > 1 ? 's' : ''} ${lc.pagesChanged.join(', ')} changed`);
+      if (lc.pagesAdded) parts.push(`${lc.pagesAdded} page${lc.pagesAdded > 1 ? 's' : ''} added`);
+      if (lc.pagesRemoved) parts.push(`${lc.pagesRemoved} page${lc.pagesRemoved > 1 ? 's' : ''} removed`);
+      if (lc.annotationsAdded || lc.annotationsChanged || lc.annotationsRemoved) parts.push(`annotations: ${lc.annotationsAdded} added, ${lc.annotationsChanged} changed, ${lc.annotationsRemoved} removed`);
+      if (lc.signaturesChanged) parts.push(`the details of ${lc.signaturesChanged} existing signature${lc.signaturesChanged > 1 ? 's were' : ' was'} rewritten`);
+      if (lc.fieldsChanged.length) parts.push(`form field${lc.fieldsChanged.length > 1 ? 's' : ''} ${lc.fieldsChanged.slice(0, 5).map((f) => '"' + f + '"').join(', ')}${lc.fieldsChanged.length > 5 ? ' and more' : ''} filled in or changed`);
+      if (lc.documentChanged) parts.push('document-level settings, actions or attachments changed');
+      return parts.join('; ');
+    };
+    const banners = v.warnings.map((w) => `<div class="sig bad" role="alert"><h3>Possible forgery attempt</h3><div class="st">${esc(w)}</div></div>`);
+    const lastOk = v.signatures.filter((x) => !x.error).pop();
+    if (v.unsignedTail > 0 && lastOk) {
+      const lc = lastOk.laterChanges; const benign = lc && lc.comparable && lc.onlySignatures;
+      banners.push(`<div class="sig ${benign ? 'warn' : 'bad'}" role="alert"><h3>${v.unsignedTail} bytes after the last signature are not signed</h3><div class="st">${benign
+        ? 'They add no visible change to the signed pages, annotations or form fields.'
+        : 'What this file shows may not be what was signed. See the changes listed under each signature.'}</div></div>`);
+    }
     const html = v.signatures.map((s, i) => {
       let cls = 'ok', st; const notes = [];
       const trusted = s.chain && s.chain.trusted;
@@ -424,31 +475,46 @@
       else {
         st = trusted ? 'Valid and trusted.' : 'Valid signature, but the signer is not confirmed.';
         if (!trusted) { cls = 'warn'; notes.push(...(s.chain ? s.chain.problems : [])); }
+        notes.push(...(s.problems || []));
+        const lc = s.laterChanges;
         if (s.coversWholeFile) notes.unshift('The document has not changed since this signature.');
-        else if (s !== last && last.coversWholeFile && !last.error) notes.unshift('Later signatures were added after this one.');
-        else { cls = 'warn'; notes.unshift(`${s.appendedBytes} bytes were added after signing. Open it in Acrobat to see what changed.`); }
+        else if (lc && lc.comparable && lc.onlySignatures) notes.unshift(`Only signatures${lc.signaturesAdded ? '' : ' or validation data'} were added after this one. The signed pages, annotations and form fields are unchanged.`);
+        else if (lc && lc.comparable) {
+          const pagesHit = lc.pagesChanged.length || lc.pagesAdded || lc.pagesRemoved;
+          cls = pagesHit ? 'bad' : 'warn';
+          st = (pagesHit ? 'Signature is valid for an earlier version, but the pages were changed after signing.' : 'Signature is valid, but the document was changed after signing.') + (trusted ? ' The signer is trusted.' : '');
+          notes.unshift('Changed after this signature: ' + changeText(lc) + '.');
+        } else { cls = 'warn'; notes.unshift(`${s.appendedBytes} bytes were added after signing and could not be compared${lc && lc.error ? ' (' + lc.error + ')' : ''}. Open it in Acrobat to see what changed.`); }
       }
       const c = s.cert; if (c) vCerts[c.sha256] = c;
       const ts = s.timestamp;
-      const tsLine = s.docTimestamp ? null : !ts ? 'None: the signing time comes from the signer\'s own computer clock.' : !ts.valid ? 'Present but invalid' + (ts.error ? ': ' + ts.error : '') : `${fmtTime(ts.time)} from ${ts.tsa}` + (ts.chain && ts.chain.trusted ? ' (trusted)' : ' (timestamp authority not in your trusted list)');
+      const tsLine = s.docTimestamp ? null : !ts ? 'None, so the certificate was checked at the current time.'
+        : !ts.valid ? 'Present but invalid' + (ts.error ? ': ' + ts.error : '')
+        : ts.trusted ? `${fmtTime(ts.time)} from ${ts.tsa} (trusted)`
+        : `${fmtTime(ts.time)} from ${ts.tsa} (authority not trusted, so this time was not used)`;
       const top = s.chain && s.chain.chain[s.chain.chain.length - 1];
       if (top) vCerts[top.sha256] = top;
-      const rows = c ? [['Signer', C.label(c.subject)], ['Organisation', c.subject.O], ['Email', c.subject.E], ['Signed at', fmtTime(ts && ts.valid ? ts.time : s.signingTime || s.claimedTime)], ['Timestamp', tsLine], ['Reason', s.reason], ['Location', s.location],
+      const claimed = s.signingTime || s.claimedTime;
+      const checkedAt = s.timeSource === 'timestamp' ? `${fmtTime(s.validationTime)}, the trusted timestamp time` : 'Now, because there is no trusted timestamp';
+      const rows = c ? [['Signer', C.label(c.subject)], ['Organisation', c.subject.O], ['Email', c.subject.E],
+        s.timeSource === 'timestamp' ? ['Signed at', fmtTime(s.validationTime)] : ['Signed at (claimed)', claimed ? fmtTime(claimed) + ', from the signer\'s own computer' : ''],
+        ['Certificate checked', checkedAt], ['Timestamp', tsLine], ['Reason', s.reason], ['Location', s.location],
         ['Chain', s.chain ? s.chain.chain.map((x) => C.label(x.subject)).join(' → ') : ''], ['Certificate', `${fmtDate(c.notBefore)} to ${fmtDate(c.notAfter)}`],
         ['Algorithm', `${s.hash} with ${s.algo ? { pkcs1: 'RSA', pss: 'RSA-PSS', ecdsa: 'ECDSA' }[s.algo.type] : c.keyType}`], ['Format', s.subFilter]] : [['Signer name', s.name]];
       const yours = (store.get('trust') || []).map((x) => x.fp);
       const btns = c && !s.error ? [
-        !trusted && !yours.includes(c.sha256) ? `<button class="link" data-trust="${esc(c.sha256)}">Trust this signer's certificate</button>` : '',
-        !trusted && top && top !== c && top.selfSigned ? `<button class="link" data-trust="${esc(top.sha256)}">Trust root "${esc(C.label(top.subject))}"</button>` : '',
+        !trusted && !yours.includes(c.sha256) ? `<button class="link" data-trust="${esc(c.sha256)}">Trust this signer's certificate…</button>` : '',
+        !trusted && top && top !== c && top.selfSigned ? `<button class="link" data-trust="${esc(top.sha256)}">Trust root "${esc(C.label(top.subject))}"…</button>` : '',
       ].join(' ') : '';
+      const notValid = s.certValidAtValidationTime === false ? `<span class="badge warn">Certificate not valid ${s.timeSource === 'timestamp' ? 'at the timestamp time' : 'now'}</span>` : '';
       return `<div class="sig ${cls}"><h3>${esc(s.docTimestamp ? 'Document timestamp' : 'Signature ' + (i + 1))}${c ? ' — ' + esc(C.label(c.subject)) : ''}</h3><div class="st">${esc(st)}</div>
         ${notes.length ? `<ul style="margin:0 0 10px;padding-left:18px">${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
         <dl class="kv">${rows.filter((r) => r[1]).map(([k, val]) => `<dt>${esc(k)}</dt><dd>${esc(val)}</dd>`).join('')}${c ? `<dt>Fingerprint</dt><dd class="fp">${esc(c.sha256)}</dd>` : ''}</dl>
-        <div>${c && c.selfSigned ? '<span class="badge warn">Self-signed certificate</span>' : ''}${s.certValidAtSigning === false ? '<span class="badge warn">Certificate not valid at signing time</span>' : ''}</div>${btns}</div>`;
+        <div>${c && c.selfSigned ? '<span class="badge warn">Self-signed certificate</span>' : ''}${notValid}</div>${btns}</div>`;
     }).join('');
-    $('vOut').innerHTML = `<p class="muted">${esc(name)} · ${v.count} signature${v.count > 1 ? 's' : ''} · file SHA-256 <span class="fp">${esc(v.sha256)}</span></p>` + html;
+    $('vOut').innerHTML = `<p class="muted">${esc(name)} · ${v.count} signature${v.count > 1 ? 's' : ''} · file SHA-256 <span class="fp">${esc(v.sha256)}</span></p>` + banners.join('') + html;
   }
-  $('vOut').onclick = async (e) => { const b = e.target.closest('[data-trust]'); if (!b) return; const c = vCerts[b.dataset.trust]; if (!c) return; await addTrust([c]); toast(`"${C.label(c.subject)}" added to your trusted certificates.`); if (lastV) runVerify(...lastV); };
+  $('vOut').onclick = (e) => { const b = e.target.closest('[data-trust]'); if (!b) return; const c = vCerts[b.dataset.trust]; if (c) askTrust([c]); };
 
   // ---------- state ----------
   function refresh() {
@@ -463,9 +529,10 @@
 
   // ---------- start ----------
   const saved = store.get('sig');
+  showForget();
   if (saved) { $('remember').checked = true; const im = new Image(); im.onload = () => { const cv = document.createElement('canvas'); cv.width = im.width; cv.height = im.height; cv.getContext('2d').drawImage(im, 0, 0); setSignature(cv); }; im.src = saved; }
   for (const k of ['loc', 'contact']) { const v = store.get(k); if (v) $(k).value = v; $(k).addEventListener('change', () => store.set(k, $(k).value)); }
-  if (store.get('ts')) $('tsOn').checked = true; const tsa = store.get('tsa'); if (tsa) $('tsaUrl').value = tsa;
+  if (store.get('ts')) $('tsOn').checked = true; const tsa = store.get('tsa'); if (C.isAllowedTsa(tsa)) $('tsaUrl').value = tsa; else if (tsa) store.set('tsa', null);
   $('tsHint').textContent = '(needs the Mac app or internet access)';
   fontButtons(); sizePad(); refresh(); renderTrust(); setupHost().then(renderTrust);
   if (!window.isSecureContext && location.protocol !== 'file:') toast('Open this page over https or as a local file: browser cryptography needs a secure context.', true);

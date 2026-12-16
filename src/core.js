@@ -116,19 +116,26 @@
     const c = P(der); const [tbs, sigAlgNode, sigBits] = kids(c); const t = kids(tbs); let i = t[0].tag === 0xa0 ? 1 : 0;
     const serial = t[i], issuer = t[i + 2], validity = kids(t[i + 3]), subject = t[i + 4], spki = t[i + 5];
     const algSeq = kids(kids(spki)[0]); const keyOid = oidOf(algSeq[0]);
-    let ca = false, ski = null;
+    // Extensions used by chain validation: basicConstraints (CA flag, path length), keyUsage, extendedKeyUsage.
+    let ca = false, ski = null, pathLen = null, keyUsage = null, eku = null, ekuCritical = false, hasBasicConstraints = false;
     const extNode = t.find((n) => n.tag === 0xa3);
     if (extNode) for (const e of kids(kids(extNode)[0])) {
       const ek = kids(e); const eo = oidOf(ek[0]); const v = val(ek[ek.length - 1]);
-      if (eo === '2.5.29.19') { const bc = kids(P(v)); ca = !!(bc[0] && bc[0].tag === 0x01 && val(bc[0])[0]); }
+      const critical = ek.length === 3 && ek[1].tag === 0x01 && val(ek[1])[0] !== 0;
+      if (eo === '2.5.29.19') {
+        hasBasicConstraints = true;
+        for (const k of kids(P(v))) { if (k.tag === 0x01) ca = val(k)[0] !== 0; else if (k.tag === 0x02) pathLen = intOf(k); }
+      }
       if (eo === '2.5.29.14') ski = new Uint8Array(val(P(v)));
+      if (eo === '2.5.29.15') { const b = val(P(v)); keyUsage = (n) => !!(b[1 + (n >> 3)] & (0x80 >> (n & 7))); }
+      if (eo === '2.5.29.37') { eku = kids(P(v)).map(oidOf); ekuCritical = critical; }
     }
     return {
       der, serial: hex(val(serial)), serialRaw: raw(serial), issuerRaw: raw(issuer), subjectRaw: raw(subject),
       subject: parseName(subject), issuer: parseName(issuer), notBefore: timeOf(validity[0]), notAfter: timeOf(validity[1]),
       spki: raw(spki), keyType: keyOid === OID.ec ? 'EC' : keyOid === OID.rsa || keyOid === OID.rsaPss ? 'RSA' : keyOid,
       curve: keyOid === OID.ec ? CURVE[oidOf(algSeq[1])] : null,
-      selfSigned: eq(raw(issuer), raw(subject)), ca, ski,
+      selfSigned: eq(raw(issuer), raw(subject)), ca, ski, pathLen, keyUsage, eku, ekuCritical, hasBasicConstraints,
       tbs: raw(tbs), sigAlg: sigAlgInfo(sigAlgNode, 'SHA-256'), sigValue: val(sigBits).subarray(1),
       sha256: hex(await digest('SHA-256', der)).toUpperCase().match(/../g).join(':'),
     };
@@ -809,14 +816,25 @@
     return token;
   }
 
-  // Builds a path from cert to a trusted anchor using the embedded certificates; checks each link's signature and validity at `at`.
-  async function validateChain(leaf, pool, anchors, at) {
+  const KU = { digitalSignature: 0, nonRepudiation: 1, keyCertSign: 5 };
+  const EKU_TIMESTAMPING = '1.3.6.1.5.5.7.3.8';
+  // Builds a path from cert to a trusted anchor using the embedded certificates and checks every link:
+  // signature, validity at `at`, the issuer's CA flag, keyUsage and path length, and (purpose 'tsa') the
+  // RFC 3161 timeStamping extended key usage on the leaf.
+  async function validateChain(leaf, pool, anchors, at, purpose = 'signing') {
     const isAnchor = (c) => anchors.some((a) => a.sha256 === c.sha256);
     const chain = [leaf]; const problems = []; let cur = leaf;
     const inTime = (c) => !at || (c.notBefore <= at && at <= c.notAfter);
+    const when = purpose === 'tsa' ? 'at the time it was checked' : 'at the validation time';
+    if (leaf.keyUsage && !leaf.keyUsage(KU.digitalSignature) && !leaf.keyUsage(KU.nonRepudiation))
+      problems.push(`${label(leaf.subject)}: certificate is not allowed to sign (keyUsage)`);
+    if (purpose === 'tsa') {
+      if (!leaf.eku || !leaf.eku.includes(EKU_TIMESTAMPING)) problems.push(`${label(leaf.subject)}: certificate is not a timestamp authority (no timeStamping extended key usage)`);
+      else if (!leaf.ekuCritical || leaf.eku.length !== 1) problems.push(`${label(leaf.subject)}: timestamp authority certificate must have timeStamping as its only, critical, extended key usage`);
+    }
     for (let d = 0; d < 10; d++) {
-      if (!inTime(cur)) problems.push(`${label(cur.subject)}: certificate was not valid at signing time`);
-      if (isAnchor(cur)) return { trusted: problems.length === 0, chain, anchor: cur, problems };
+      if (!inTime(cur)) problems.push(`${label(cur.subject)}: certificate was not valid ${when}`);
+      if (isAnchor(cur)) return { trusted: problems.length === 0, chain, anchor: cur, problems, at };
       if (cur.selfSigned) { problems.push(`Root "${label(cur.subject)}" is not in your trusted certificates`); break; }
       let next = null;
       for (const c of [...anchors, ...pool]) {
@@ -824,25 +842,136 @@
         if (await verifySig(c, cur.sigValue, cur.tbs, cur.sigAlg).catch(() => false)) { next = c; break; }
       }
       if (!next) { problems.push(`Issuer "${label(cur.issuer)}" was not found among embedded or trusted certificates`); break; }
-      if (!next.ca && !isAnchor(next)) problems.push(`${label(next.subject)} is not a CA certificate`);
+      // Issuer constraints. A trusted root with no basicConstraints at all (old v1 roots) may still issue;
+      // any other certificate must say CA:TRUE, even one you trusted, so a trusted end-user certificate cannot mint others.
+      const legacyRoot = isAnchor(next) && next.selfSigned && !next.hasBasicConstraints;
+      if (!next.ca && !legacyRoot) problems.push(`${label(next.subject)} is not a CA certificate, so it cannot issue certificates`);
+      if (next.keyUsage && !next.keyUsage(KU.keyCertSign)) problems.push(`${label(next.subject)} is not allowed to sign certificates (keyUsage)`);
+      const below = chain.length - 1; // CA certificates between this issuer and the leaf
+      if (next.pathLen != null && below > next.pathLen) problems.push(`${label(next.subject)}: path length limit (${next.pathLen}) exceeded`);
       chain.push(next); cur = next;
     }
-    return { trusted: false, chain, anchor: null, problems };
+    return { trusted: false, chain, anchor: null, problems, at };
   }
 
-  /* opts: { anchors: [parsed certs] } */
+  // ---------- Changes between revisions ----------
+  // Small sync FNV-1a hash, only used to compare objects between two revisions of the same file.
+  const fnv = (b, h = 0x811c9dc5) => { for (let i = 0; i < b.length; i++) { h ^= b[i]; h = Math.imul(h, 0x01000193) >>> 0; } return h; };
+  // Structural fingerprint of a PDF object with references resolved; `skip` lists dictionary keys to leave out.
+  function fingerprint(L, ctx, obj, skip, stack = [], depth = 0) {
+    const { PDFRef, PDFDict, PDFArray, PDFStream } = L;
+    if (depth > 40) return '…';
+    if (obj instanceof PDFRef) {
+      if (stack.includes(obj.tag)) return '^';
+      return fingerprint(L, ctx, ctx.lookup(obj), skip, [...stack, obj.tag], depth + 1);
+    }
+    if (obj instanceof PDFStream) {
+      const body = obj.getContents ? obj.getContents() : obj.contents || new Uint8Array(0);
+      return 'S' + fingerprint(L, ctx, obj.dict, skip, stack, depth + 1) + '#' + fnv(body).toString(16) + ':' + body.length;
+    }
+    if (obj instanceof PDFDict) {
+      const out = [];
+      for (const [k, v] of obj.entries()) { const key = k.asString(); if (!skip.has(key)) out.push(key + '=' + fingerprint(L, ctx, v, skip, stack, depth + 1)); }
+      return '<<' + out.sort().join(' ') + '>>';
+    }
+    if (obj instanceof PDFArray) return '[' + obj.asArray().map((v) => fingerprint(L, ctx, v, skip, stack, depth + 1)).join(' ') + ']';
+    return obj == null ? 'null' : obj.toString();
+  }
+  const PAGE_SKIP = new Set(['/Parent', '/Annots']);
+  const ANNOT_SKIP = new Set(['/Parent', '/P']);
+  const SIG_SKIP = new Set(['/Parent', '/P', '/V']);
+  const FIELD_SKIP = new Set(['/Parent', '/P', '/Kids', '/AP']);
+  const CATALOG_SKIP = new Set(['/AcroForm', '/Pages', '/Metadata', '/DSS', '/Perms', '/Extensions']);
+  async function snapshot(L, bytes) {
+    const { PDFDocument, PDFName, PDFDict, PDFArray, PDFRef } = L;
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false, throwOnInvalidObject: false });
+    const ctx = doc.context;
+    const isSigField = (d) => { for (let x = d, i = 0; x instanceof PDFDict && i < 10; x = x.lookup(PDFName.of('Parent')), i++) { const ft = x.lookup(PDFName.of('FT')); if (ft && ft.asString() === '/Sig') return true; } return false; };
+    const pages = doc.getPages().map((pg) => {
+      const annots = new Map(); const arr = pg.node.lookup(PDFName.of('Annots'));
+      if (arr instanceof PDFArray) for (const r of arr.asArray()) {
+        const d = ctx.lookup(r); if (!(d instanceof PDFDict)) continue; const sig = isSigField(d);
+        const v = sig ? d.get(PDFName.of('V')) : null; // the signature value dictionary itself must not change later
+        annots.set(r instanceof PDFRef ? r.tag : 'direct' + annots.size, { sig, fp: fingerprint(L, ctx, d, sig ? SIG_SKIP : ANNOT_SKIP), vfp: v ? fnv(new TextEncoder().encode(fingerprint(L, ctx, v, new Set()))) : null });
+      }
+      return { fp: fingerprint(L, ctx, pg.node, PAGE_SKIP), annots };
+    });
+    const fields = new Map(); const acro = doc.catalog.lookup(PDFName.of('AcroForm'));
+    const walk = (arr, prefix, depth) => {
+      if (!(arr instanceof PDFArray) || depth > 20) return;
+      for (const r of arr.asArray()) {
+        const d = ctx.lookup(r); if (!(d instanceof PDFDict)) continue;
+        const t = d.lookup(PDFName.of('T')); const name = prefix + (t && t.decodeText ? (prefix ? '.' : '') + t.decodeText() : '');
+        const kidsArr = d.lookup(PDFName.of('Kids'));
+        if (kidsArr instanceof PDFArray && kidsArr.asArray().some((k) => { const kd = ctx.lookup(k); return kd instanceof PDFDict && kd.has(PDFName.of('T')); })) walk(kidsArr, name, depth + 1);
+        else if (!isSigField(d)) fields.set(name || 'unnamed field', fingerprint(L, ctx, d, FIELD_SKIP));
+      }
+    };
+    if (acro instanceof PDFDict) walk(acro.lookup(PDFName.of('Fields')), '', 0);
+    return { pages, fields, catalog: fingerprint(L, ctx, doc.catalog, CATALOG_SKIP) };
+  }
+  // Compares the signed revision with the current file. Adding signatures (and DSS/LTV data) is the only change
+  // that leaves what was signed as it was; everything else is listed.
+  async function compareRevisions(signedBytes, currentBytes) {
+    const L = root.PDFLib || globalThis.PDFLib;
+    if (!L) return { comparable: false, error: 'PDF library not loaded' };
+    try {
+      const a = await snapshot(L, signedBytes), b = await snapshot(L, currentBytes);
+      const out = { comparable: true, pagesAdded: Math.max(0, b.pages.length - a.pages.length), pagesRemoved: Math.max(0, a.pages.length - b.pages.length),
+        pagesChanged: [], annotationsAdded: 0, annotationsChanged: 0, annotationsRemoved: 0, signaturesAdded: 0, signaturesChanged: 0, fieldsChanged: [], documentChanged: a.catalog !== b.catalog };
+      for (let i = 0; i < Math.min(a.pages.length, b.pages.length); i++) {
+        const pa = a.pages[i], pb = b.pages[i];
+        if (pa.fp !== pb.fp) out.pagesChanged.push(i + 1);
+        for (const [k, v] of pa.annots) { const w = pb.annots.get(k); if (!w) out.annotationsRemoved++; else if (w.fp !== v.fp) out.annotationsChanged++; else if (v.vfp != null && w.vfp !== v.vfp) out.signaturesChanged++; }
+        for (const [k, v] of pb.annots) if (!pa.annots.has(k)) { if (v.sig) out.signaturesAdded++; else out.annotationsAdded++; }
+      }
+      for (const [k, v] of a.fields) if (b.fields.get(k) !== v) out.fieldsChanged.push(k);
+      for (const k of b.fields.keys()) if (!a.fields.has(k)) out.fieldsChanged.push(k);
+      out.onlySignatures = !out.pagesAdded && !out.pagesRemoved && !out.pagesChanged.length && !out.annotationsAdded && !out.annotationsChanged &&
+        !out.annotationsRemoved && !out.signaturesChanged && !out.fieldsChanged.length && !out.documentChanged;
+      return out;
+    } catch (e) { return { comparable: false, error: e.message }; }
+  }
+
+  // ---------- Verification ----------
+  // Offset of the "N G obj" header of the object that contains position `pos`, or -1.
+  function objHeaderBefore(s, pos) {
+    for (let i = s.lastIndexOf('obj', pos); i > 0; i = s.lastIndexOf('obj', i - 1)) {
+      if (s.slice(i - 3, i) === 'end') continue;
+      const m = s.slice(Math.max(0, i - 32), i).match(/(\d+)\s+(\d+)\s+$/);
+      if (m && /[\s<]/.test(s[i + 3] || '')) return i - m[0].length;
+    }
+    return -1;
+  }
+  /* opts: { anchors: [parsed certs], now: Date (defaults to the current time) }
+     Time policy: a certificate is checked at the time of an RFC 3161 timestamp only when the timestamp is
+     consistent AND its authority chains to a trusted root (checked now, with the timeStamping EKU).
+     Otherwise it is checked now; the signer's own clock (/M, signingTime) is shown as claimed only. */
   async function verifyPdf(bytes, opts = {}) {
-    bytes = u8(bytes); const s = latin1(bytes); const results = []; const anchors = opts.anchors || [];
-    const re = /\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/g; let m;
+    bytes = u8(bytes); const s = latin1(bytes); const results = []; const anchors = opts.anchors || []; const warnings = [];
+    const now = opts.now || new Date();
+    const re = /\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/g; let m; const seen = new Set();
     while ((m = re.exec(s))) {
-      const br = m.slice(1, 5).map(Number);
-      const objStart = s.lastIndexOf(' obj', m.index); const objEnd = s.indexOf('endobj', m.index);
-      const dict = s.slice(objStart, objEnd < 0 ? m.index + 4000 : objEnd);
+      const br = m.slice(1, 5).map(Number); const mEnd = m.index + m[0].length;
+      const inSigned = (from, to) => (from >= br[0] && to <= br[0] + br[1]) || (from >= br[2] && to <= br[2] + br[3]);
+      // The signature dictionary has to be the one the signature covers: the /ByteRange entry and the whole object,
+      // apart from the /Contents gap, must lie inside the signed bytes. Anything else was added later and is ignored.
+      const objStart = objHeaderBefore(s, m.index); const objEnd = s.indexOf('endobj', mEnd);
+      const sane = br[0] === 0 && br[1] <= br[2] && br[2] + br[3] <= bytes.length;
+      const signedDict = sane && objStart >= 0 && objEnd > 0 && inSigned(m.index, mEnd) && objStart < br[1] && objEnd >= br[2] && inSigned(objStart, br[1]) && inSigned(br[2], objEnd + 6);
+      if (!signedDict) {
+        if (sane && objStart >= 0) warnings.push(`A signature dictionary at byte ${objStart} is not covered by the signature it claims and was ignored. Someone may have tried to change the signer's name, reason or location.`);
+        else results.push({ byteRange: br, problems: [], error: 'Signature dictionary is damaged or points outside the file' });
+        continue;
+      }
+      const key = br.join(' ');
+      if (seen.has(key)) { warnings.push(`A second signature dictionary claims the same signed bytes (${key}) and was ignored.`); continue; }
+      seen.add(key);
+      const dict = s.slice(objStart, br[1]) + s.slice(br[2], objEnd); // signed bytes only
       const r = { byteRange: br, name: dictField(dict, 'Name'), reason: dictField(dict, 'Reason'), location: dictField(dict, 'Location'), problems: [] };
       const sub = dict.match(/\/SubFilter\s*\/([^\s/>\]]+)/); r.subFilter = sub ? sub[1] : '?';
       r.claimedTime = parsePdfDate(dictField(dict, 'M'));
       try {
-        if (br[0] !== 0 || br[1] > bytes.length || br[2] + br[3] > bytes.length) throw new Error('ByteRange points outside the file');
         const cont = s.slice(br[1], br[2]);
         if (cont[0] !== '<' || cont[cont.length - 1] !== '>') throw new Error('Signature value is not where the ByteRange says');
         const cms = unhex(cont.slice(1, -1));
@@ -850,27 +979,53 @@
         r.appendedBytes = bytes.length - (br[2] + br[3]);
         const content = concat([bytes.subarray(br[0], br[0] + br[1]), bytes.subarray(br[2], br[2] + br[3])]);
         if (r.subFilter === 'ETSI.RFC3161') {
-          // Document timestamp: the token itself covers the byte ranges.
+          // Document timestamp: the token itself covers the byte ranges; its authority is checked now.
           const t = await inspectCms(cms, null); const tst = parseTst(t.eContent);
           r.docTimestamp = true; r.cert = t.cert; r.signer = label(t.cert.subject); r.hash = tst.imprintHash;
           r.integrity = eq(tst.imprint, await digest(tst.imprintHash, content)); r.signatureValid = t.signatureValid && t.integrity;
-          r.signingTime = tst.time; r.timestamp = { time: tst.time, tsa: r.signer, valid: r.integrity && r.signatureValid };
-          r.chain = await validateChain(t.cert, t.certs, anchors, tst.time);
+          r.chain = await validateChain(t.cert, t.certs, anchors, now, 'tsa');
+          r.timestamp = { time: tst.time, tsa: r.signer, valid: r.integrity && r.signatureValid, trusted: r.integrity && r.signatureValid && r.chain.trusted };
+          r.signingTime = tst.time; r.validationTime = now; r.timeSource = 'now';
         } else {
           const c = await inspectCms(cms, content);
           Object.assign(r, { cert: c.cert, signer: label(c.cert.subject), hash: c.hash, integrity: c.integrity, signatureValid: c.signatureValid, signingTime: c.signingTime, algo: c.info });
           if (c.tst) {
-            try { const ts = await checkTimestamp(c.tst, c.sigVal); ts.chain = await validateChain(ts.cert, ts.certs, anchors, ts.time); r.timestamp = ts; }
-            catch (e) { r.timestamp = { valid: false, error: e.message }; }
+            try {
+              const ts = await checkTimestamp(c.tst, c.sigVal); ts.chain = await validateChain(ts.cert, ts.certs, anchors, now, 'tsa');
+              ts.trusted = ts.valid && ts.chain.trusted && ts.time <= new Date(now.getTime() + 5 * 60000);
+              r.timestamp = ts;
+            } catch (e) { r.timestamp = { valid: false, trusted: false, error: e.message }; }
           }
-          const at = r.timestamp && r.timestamp.valid ? r.timestamp.time : (r.signingTime || r.claimedTime || new Date());
-          r.certValidAtSigning = c.cert.notBefore <= at && at <= c.cert.notAfter;
-          r.chain = await validateChain(c.cert, c.certs, anchors, at);
+          const useTs = !!(r.timestamp && r.timestamp.trusted);
+          r.validationTime = useTs ? r.timestamp.time : now; r.timeSource = useTs ? 'timestamp' : 'now';
+          r.certValidAtValidationTime = c.cert.notBefore <= r.validationTime && r.validationTime <= c.cert.notAfter;
+          r.certValidAtSigning = r.certValidAtValidationTime; // older name kept for callers
+          r.chain = await validateChain(c.cert, c.certs, anchors, r.validationTime, 'signing');
+          if (!useTs) {
+            const claimed = r.signingTime || r.claimedTime;
+            if (claimed && claimed > now) r.problems.push('The signing time the signer claims is in the future.');
+            if (r.timestamp && !r.timestamp.trusted) r.problems.push('The timestamp is not from a trusted timestamp authority, so the certificate was checked at the current time.');
+          }
         }
+        if (!r.coversWholeFile && r.integrity && r.signatureValid) r.laterChanges = await compareRevisions(bytes.subarray(0, br[2] + br[3]), bytes);
       } catch (e) { r.error = e.message; }
       results.push(r);
     }
-    return { count: results.length, signatures: results, sha256: hex(await digest('SHA-256', bytes)) };
+    // Bytes after the last signed revision that no signature covers.
+    const ends = results.filter((r) => !r.error && r.byteRange).map((r) => r.byteRange[2] + r.byteRange[3]);
+    const unsignedTail = ends.length ? bytes.length - Math.max(...ends) : 0;
+    return { count: results.length, signatures: results, warnings, unsignedTail, sha256: hex(await digest('SHA-256', bytes)) };
+  }
+
+  // ---------- Timestamp servers ----------
+  // The only TSA URLs SignDesk contacts. The desktop shell refuses anything else.
+  const TSA_URLS = ['http://timestamp.digicert.com', 'http://timestamp.sectigo.com', 'https://freetsa.org/tsr'];
+  const isAllowedTsa = (url) => TSA_URLS.includes(url);
+  // Argument list for /usr/bin/curl (run without a shell): POSTs the request file and writes the reply file.
+  function curlArgs(url, reqPath, respPath) {
+    if (!isAllowedTsa(url)) throw new Error('That timestamp server is not on SignDesk\'s list.');
+    for (const p of [reqPath, respPath]) if (typeof p !== 'string' || !p.startsWith('/') || /[\0\r\n]/.test(p)) throw new Error('Bad temporary file path');
+    return ['-sS', '-f', '-m', '25', '--proto', '=http,https', '--max-redirs', '0', '-H', 'Content-Type: application/timestamp-query', '--data-binary', '@' + reqPath, '-o', respPath, '--', url];
   }
 
   // Reads certificates from PEM text or DER bytes.
@@ -885,6 +1040,6 @@
     return [await parseCert(bytes)];
   }
 
-  const api = { createIdentity, readP12, writeP12, pemCert, signPdf, verifyPdf, parseCert, readCerts, validateChain, decryptPdf, isEncrypted, label, hex, localStamp, _DER: D, _P: P };
+  const api = { createIdentity, readP12, writeP12, pemCert, signPdf, verifyPdf, compareRevisions, parseCert, readCerts, validateChain, TSA_URLS, isAllowedTsa, curlArgs, decryptPdf, isEncrypted, label, hex, localStamp, _DER: D, _P: P };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SignCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);

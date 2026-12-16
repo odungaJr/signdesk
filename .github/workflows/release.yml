@@ -1,0 +1,26 @@
+# Builds dist/SignDesk.html and attaches it to a GitHub release when a version tag (v1.2.3) is pushed.
+# The built file is no longer committed to the repository.
+name: Release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npm run build
+      - name: Checksum
+        run: cd dist && sha256sum SignDesk.html > SignDesk.html.sha256
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/SignDesk.html dist/SignDesk.html.sha256 --title "SignDesk $GITHUB_REF_NAME" --generate-notes

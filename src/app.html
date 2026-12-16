@@ -156,6 +156,7 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
       <div class="preview" id="sigPrev"><span class="muted">Your signature will appear here</span></div>
       <label class="check"><input type="checkbox" id="showText" checked>Add signer name and date beside the signature</label>
       <label class="check"><input type="checkbox" id="remember">Remember this signature image on this computer</label>
+      <button type="button" class="link" id="sigForget" hidden>Forget the saved signature image</button>
     </div>
 
     <div class="card">
@@ -208,6 +209,12 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
       <input type="file" id="vFile" accept="application/pdf,.pdf" hidden>
       <div><h3>Drop a signed PDF to check it</h3><div class="muted">Checks each signature's mathematics, whether the document changed after signing, and who signed.</div></div>
     </label>
+    <div class="sig warn" id="trustConfirm" role="dialog" aria-modal="false" aria-labelledby="trustConfirmTitle" hidden>
+      <h3 id="trustConfirmTitle">Trust this certificate?</h3>
+      <div id="trustConfirmBody"></div>
+      <p class="muted">Anyone can make a certificate with any name in it. Trust it only if you have checked the SHA-256 fingerprint with its owner by phone, in person or another channel you already know. Every signature that chains to it will then show as trusted.</p>
+      <button class="btn" id="trustYes">Trust it</button> <button class="link" id="trustNo">Cancel</button>
+    </div>
     <div id="vOut"></div>
     <div class="card" id="trustCard">
       <h2>Trusted certificates</h2>
@@ -215,7 +222,7 @@ input:focus-visible,select:focus-visible,button:focus-visible,.drop:focus-within
       <div id="trustList"></div>
       <label for="trustFile">Add a CA or signer certificate (.cer, .crt, .pem)</label><input type="file" id="trustFile" accept=".cer,.crt,.pem,.der" multiple>
     </div>
-    <p class="muted">A signature is marked trusted when its certificate chain leads to a certificate in this list and every certificate was valid at signing time. Revocation (CRL/OCSP) is not checked, so for high-value documents also confirm the signer through a second channel.</p>
+    <p class="muted">A signature is marked trusted when its certificate chain leads to a certificate in this list and every certificate is valid now, or was valid at the time of a timestamp from a trusted timestamp authority. The signing time a signer's own computer writes is shown but never relied on. Revocation (CRL/OCSP) is not checked, so for high-value documents also confirm the signer through a second channel.</p>
   </div>
 </section>
 

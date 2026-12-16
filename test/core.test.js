@@ -46,10 +46,12 @@ async function samplePdf(objectStreams) {
     console.log('ok - decrypts ' + f + ' with user and owner passwords');
   }
   const root = (await C.readCerts(fx('test-root-ca.crt')))[0];
-  const noTrust = (await C.verifyPdf(fx('chain-timestamped.pdf'))).signatures[0];
-  assert.ok(noTrust.integrity && noTrust.signatureValid && !noTrust.chain.trusted && noTrust.timestamp.valid);
-  const withTrust = (await C.verifyPdf(fx('chain-timestamped.pdf'), { anchors: [root] })).signatures[0];
-  assert.ok(withTrust.chain.trusted && withTrust.chain.chain.length === 3 && withTrust.timestamp.chain.trusted);
+  // The fixture certificates run to 2027-12-01; pin the clock so the test does not expire with them.
+  const now = new Date('2027-01-15T00:00:00Z');
+  const noTrust = (await C.verifyPdf(fx('chain-timestamped.pdf'), { now })).signatures[0];
+  assert.ok(noTrust.integrity && noTrust.signatureValid && !noTrust.chain.trusted && noTrust.timestamp.valid && !noTrust.timestamp.trusted && noTrust.timeSource === 'now');
+  const withTrust = (await C.verifyPdf(fx('chain-timestamped.pdf'), { anchors: [root], now })).signatures[0];
+  assert.ok(withTrust.chain.trusted && withTrust.chain.chain.length === 3 && withTrust.timestamp.chain.trusted && withTrust.timestamp.trusted && withTrust.timeSource === 'timestamp');
   console.log('ok - chain to trusted root and RFC 3161 timestamp');
   for (const [f, type] of [['openssl-rsa-pss.pdf', 'pss'], ['openssl-ecdsa-p384.pdf', 'ecdsa']]) {
     const s = (await C.verifyPdf(fx(f))).signatures[0]; assert.ok(s.integrity && s.signatureValid && s.algo.type === type, f);
